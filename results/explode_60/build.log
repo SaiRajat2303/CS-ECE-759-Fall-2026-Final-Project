@@ -1,0 +1,28 @@
+-- The CXX compiler identification is GNU 14.3.1
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Looking for a CUDA compiler
+-- Looking for a CUDA compiler - /opt/apps/cuda/x86_64/13.0.0/default/bin/nvcc
+-- The CUDA compiler identification is NVIDIA 13.0.48 with host compiler GNU 14.3.1
+-- Detecting CUDA compiler ABI info
+-- Detecting CUDA compiler ABI info - done
+-- Check for working CUDA compiler: /opt/apps/cuda/x86_64/13.0.0/default/bin/nvcc - skipped
+-- Detecting CUDA compile features
+-- Detecting CUDA compile features - done
+-- Found CUDAToolkit: /opt/apps/cuda/x86_64/13.0.0/default/targets/x86_64-linux/include;/opt/apps/cuda/x86_64/13.0.0/default/targets/x86_64-linux/include/cccl (found version "13.0.48")
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Configuring done (6.1s)
+-- Generating done (0.0s)
+-- Build files have been written to: /srv/home/eweinshenker/CS-ECE-759-Fall-2026-Final-Project/test/3D_dragon/build-gpu
+[ 40%] Building CUDA object CMakeFiles/bvh_cuda_bench.dir/bvh_cuda_bench.cu.o
+[ 40%] Building CUDA object CMakeFiles/bvh_cuda_bench.dir/srv/home/eweinshenker/CS-ECE-759-Fall-2026-Final-Project/src/kernels.cu.o
+[ 60%] Building CXX object CMakeFiles/make_frames.dir/make_frames.cpp.o
+[ 80%] Linking CXX executable make_frames
+[ 80%] Built target make_frames
+[100%] Linking CUDA executable bvh_cuda_bench
+[100%] Built target bvh_cuda_bench

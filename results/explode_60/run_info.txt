@@ -1,0 +1,7 @@
+job:     131618 on euler04.engr.wisc.edu, Fri Nov 27 01:34:02 PM CST 2026
+commit:  bf43f84
+mesh:    /srv/home/eweinshenker/CS-ECE-759-Fall-2026-Final-Project/assets/graphics/dragon_recon/dragon_vrip.ply
+run:     modes=[explode] frames=20 amount=1.0 cam=1024x1024 rnd=1048576 repeats=5
+nsys:    NVIDIA Nsight Systems version 2025.3.2.367-253236224375v0
+nvcc:    Build cuda_13.0.r13.0/compiler.36260728_0
+gpu:     NVIDIA RTX 4000 SFF Ada Generation, 580.159.04, 20475 MiB
