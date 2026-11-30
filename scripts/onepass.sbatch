@@ -2,8 +2,8 @@
 #SBATCH -J lbvh_onepass
 #SBATCH -p instruction
 #SBATCH --gres=gpu:rtx4000ada:1
-#SBATCH -c 2
-#SBATCH --mem=16G
+#SBATCH -c 1
+#SBATCH --mem=8G
 #SBATCH -t 0-00:25:00
 #SBATCH -o onepass_%j.out
 #SBATCH -e onepass_%j.out
