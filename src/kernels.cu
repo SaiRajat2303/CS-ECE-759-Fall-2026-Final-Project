@@ -38,6 +38,26 @@ onePassKernel(const uint32_t* sortedKeys, const Vec3* points, const uint32_t* so
   if (i < n) onePassBody(i, n, sortedKeys, points, sortedPrims, nodes, flags);
 }
 
+__global__ void __launch_bounds__(LBVH_BLOCK_SIZE)
+mortonBoxKernel(const AABB* boxes, const AABB* centreBounds, uint32_t* keys, uint32_t* vals,
+                int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) mortonBoxBody(i, boxes, centreBounds, keys, vals);
+}
+
+__global__ void __launch_bounds__(LBVH_BLOCK_SIZE)
+refitBoxKernel(const AABB* boxes, const uint32_t* sortedPrims, int n, NodeView nodes, int* flags) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) refitBody(i, n, boxes, sortedPrims, nodes, flags);
+}
+
+__global__ void __launch_bounds__(LBVH_BLOCK_SIZE)
+onePassBoxKernel(const uint32_t* sortedKeys, const AABB* boxes, const uint32_t* sortedPrims, int n,
+                 NodeView nodes, int* flags) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) onePassBody(i, n, sortedKeys, boxes, sortedPrims, nodes, flags);
+}
+
 __global__ void __launch_bounds__(kQueryBlockSize)
 radiusCountKernel(NodeView nodes, const Vec3* queries, int numQueries, float radiusSquared,
                   int* counts) {

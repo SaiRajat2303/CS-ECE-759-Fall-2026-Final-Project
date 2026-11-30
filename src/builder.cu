@@ -1,6 +1,7 @@
 // builder.cu -- buffers, host-memory modes, kernel launches and CUDA Graph.
 //
 // Compiled without -maxrregcount so CUB's kernels keep their own tuning.
+#include "lbvh/boxes.h"
 #include "lbvh/builder.h"
 
 #include <chrono>
@@ -39,6 +40,10 @@ double msSince(Clock::time_point start) {
 // and boxes are merged pairwise.
 struct PointToBox {
   LBVH_HD AABB operator()(const Vec3& p) const { return pointBox(p); }
+};
+/* For box primitives the reduction covers the box centres, which the Morton codes are quantized against. */
+struct CentreToBox {
+  LBVH_HD AABB operator()(const AABB& b) const { return pointBox(boxCentre(b)); }
 };
 struct MergeBoxes {
   LBVH_HD AABB operator()(const AABB& a, const AABB& b) const { return merge(a, b); }
@@ -96,8 +101,12 @@ bool parseLaunchMode(const std::string& s, LaunchMode& m) {
 // Construction: allocate everything once, outside the timed build
 // ---------------------------------------------------------------------------
 
-Builder::Builder(int n, HostMem hostMem, LaunchMode launch, Algo algo)
-    : n_(n), hostMem_(hostMem), launch_(launch), algo_(algo) {
+size_t Builder::primBytes() const {
+  return static_cast<size_t>(n_) * (kind_ == PrimKind::Boxes ? sizeof(AABB) : sizeof(Vec3));
+}
+
+Builder::Builder(int n, HostMem hostMem, LaunchMode launch, Algo algo, PrimKind kind)
+    : n_(n), hostMem_(hostMem), launch_(launch), algo_(algo), kind_(kind) {
   if (n < 2) {
     std::fprintf(stderr, "lbvh::Builder needs at least 2 points (got %d)\n", n);
     std::exit(1);
@@ -110,35 +119,35 @@ Builder::Builder(int n, HostMem hostMem, LaunchMode launch, Algo algo)
   LBVH_CUDA_CHECK(cudaStreamCreate(&stream_));
   for (auto& e : events_) LBVH_CUDA_CHECK(cudaEventCreate(&e));
 
-  const size_t pointBytes = static_cast<size_t>(n_) * sizeof(Vec3);
+  const size_t pointBytes = primBytes();
   const size_t wordBytes = static_cast<size_t>(n_) * sizeof(uint32_t);
   const size_t numNodes = 2 * static_cast<size_t>(n_) - 1;
 
   // Host-side input buffer, and where the kernels read the points from.
   switch (hostMem_) {
     case HostMem::Pageable:
-      hostPoints_ = static_cast<Vec3*>(std::malloc(pointBytes));
-      if (!hostPoints_) {
+      hostPrims_ = static_cast<char*>(std::malloc(pointBytes));
+      if (!hostPrims_) {
         std::fprintf(stderr, "out of host memory\n");
         std::exit(1);
       }
-      deviceAlloc(devicePoints_, pointBytes);
+      deviceAlloc(devicePrims_, pointBytes);
       break;
     case HostMem::Pinned:
       {
         void* raw = nullptr;
         LBVH_CUDA_CHECK(cudaHostAlloc(&raw, pointBytes, cudaHostAllocDefault));
-        hostPoints_ = static_cast<Vec3*>(raw);
+        hostPrims_ = static_cast<char*>(raw);
       }
-      deviceAlloc(devicePoints_, pointBytes);
+      deviceAlloc(devicePrims_, pointBytes);
       break;
     case HostMem::Unified:
     case HostMem::UnifiedPrefetch:
     {
       void* raw = nullptr;
       LBVH_CUDA_CHECK(cudaMallocManaged(&raw, pointBytes, cudaMemAttachGlobal));
-      hostPoints_ = static_cast<Vec3*>(raw);
-      devicePoints_ = hostPoints_;  // one buffer, visible to both sides
+      hostPrims_ = static_cast<char*>(raw);
+      devicePrims_ = hostPrims_;  // one buffer, visible to both sides
     }
       break;
   }
@@ -158,9 +167,17 @@ Builder::Builder(int n, HostMem hostMem, LaunchMode launch, Algo algo)
   // CUB needs scratch memory. Ask each algorithm how much (first call, with a
   // null pointer) and allocate it here, so no allocation happens in the build.
   {
-    auto boxes = thrust::make_transform_iterator(devicePoints_, PointToBox());
-    LBVH_CUDA_CHECK(cub::DeviceReduce::Reduce(nullptr, reduceTempBytes_, boxes, sceneBox_, n_,
-                                              MergeBoxes(), emptyBox(), stream_));
+    if (kind_ == PrimKind::Boxes) {
+      auto in = thrust::make_transform_iterator(reinterpret_cast<const AABB*>(devicePrims_),
+                                                CentreToBox());
+      LBVH_CUDA_CHECK(cub::DeviceReduce::Reduce(nullptr, reduceTempBytes_, in, sceneBox_, n_,
+                                                MergeBoxes(), emptyBox(), stream_));
+    } else {
+      auto in = thrust::make_transform_iterator(reinterpret_cast<const Vec3*>(devicePrims_),
+                                                PointToBox());
+      LBVH_CUDA_CHECK(cub::DeviceReduce::Reduce(nullptr, reduceTempBytes_, in, sceneBox_, n_,
+                                                MergeBoxes(), emptyBox(), stream_));
+    }
     deviceAlloc(reduceTemp_, reduceTempBytes_);
 
     cub::DoubleBuffer<uint32_t> keys(keys_[0], keys_[1]);
@@ -183,16 +200,16 @@ Builder::~Builder() {
   if (graph_) cudaGraphDestroy(graph_);
   switch (hostMem_) {
     case HostMem::Pageable:
-      std::free(hostPoints_);
-      cudaFree(devicePoints_);
+      std::free(hostPrims_);
+      cudaFree(devicePrims_);
       break;
     case HostMem::Pinned:
-      cudaFreeHost(hostPoints_);
-      cudaFree(devicePoints_);
+      cudaFreeHost(hostPrims_);
+      cudaFree(devicePrims_);
       break;
     case HostMem::Unified:
     case HostMem::UnifiedPrefetch:
-      cudaFree(hostPoints_);
+      cudaFree(hostPrims_);
       break;
   }
   cudaFree(sceneBox_);
@@ -212,20 +229,30 @@ Builder::~Builder() {
 // Input
 // ---------------------------------------------------------------------------
 
-void Builder::setPoints(const Vec3* points) {
+void Builder::setPrims(const void* prims) {
   // The stream is idle here: build() always waits for the GPU before returning.
   // For unified memory this write faults the pages back to the host.
-  std::memcpy(hostPoints_, points, static_cast<size_t>(n_) * sizeof(Vec3));
+  std::memcpy(hostPrims_, prims, primBytes());
+}
+
+void Builder::setPoints(const Vec3* points) {
+  if (kind_ != PrimKind::Points) std::abort();
+  setPrims(points);
+}
+
+void Builder::setBoxes(const AABB* boxes) {
+  if (kind_ != PrimKind::Boxes) std::abort();
+  setPrims(boxes);
 }
 
 // Host-to-device step. Kept out of the CUDA Graph so that all four memory
 // modes work the same way in both launch modes.
 void Builder::issueTransfer() {
-  const size_t pointBytes = static_cast<size_t>(n_) * sizeof(Vec3);
+  const size_t pointBytes = primBytes();
   switch (hostMem_) {
     case HostMem::Pageable:
     case HostMem::Pinned:
-      LBVH_CUDA_CHECK(cudaMemcpyAsync(devicePoints_, hostPoints_, pointBytes,
+      LBVH_CUDA_CHECK(cudaMemcpyAsync(devicePrims_, hostPrims_, pointBytes,
                                       cudaMemcpyHostToDevice, stream_));
       break;
     case HostMem::Unified:
@@ -235,9 +262,9 @@ void Builder::issueTransfer() {
       cudaMemLocation location;
       location.type = cudaMemLocationTypeDevice;
       location.id = device_;
-      LBVH_CUDA_CHECK(cudaMemPrefetchAsync(devicePoints_, pointBytes, location, 0, stream_));
+      LBVH_CUDA_CHECK(cudaMemPrefetchAsync(devicePrims_, pointBytes, location, 0, stream_));
 #else
-      LBVH_CUDA_CHECK(cudaMemPrefetchAsync(devicePoints_, pointBytes, device_, stream_));
+      LBVH_CUDA_CHECK(cudaMemPrefetchAsync(devicePrims_, pointBytes, device_, stream_));
 #endif
       break;
     }
@@ -258,15 +285,28 @@ void Builder::issueKernels(bool recordEvents) {
 
   // Stage 1: scene bounding box. The result stays on the GPU (sceneBox_), so
   // the host never has to wait for it.
-  auto boxes = thrust::make_transform_iterator(devicePoints_, PointToBox());
+  const bool isBoxes = kind_ == PrimKind::Boxes;
+  const Vec3* points = reinterpret_cast<const Vec3*>(devicePrims_);
+  const AABB* primBoxes = reinterpret_cast<const AABB*>(devicePrims_);
   size_t reduceBytes = reduceTempBytes_;
-  LBVH_CUDA_CHECK(cub::DeviceReduce::Reduce(reduceTemp_, reduceBytes, boxes, sceneBox_, n_,
-                                            MergeBoxes(), emptyBox(), stream_));
+  if (isBoxes) {
+    auto in = thrust::make_transform_iterator(primBoxes, CentreToBox());
+    LBVH_CUDA_CHECK(cub::DeviceReduce::Reduce(reduceTemp_, reduceBytes, in, sceneBox_, n_,
+                                              MergeBoxes(), emptyBox(), stream_));
+  } else {
+    auto in = thrust::make_transform_iterator(points, PointToBox());
+    LBVH_CUDA_CHECK(cub::DeviceReduce::Reduce(reduceTemp_, reduceBytes, in, sceneBox_, n_,
+                                              MergeBoxes(), emptyBox(), stream_));
+  }
   mark(2);
 
   // Stage 2: Morton codes.
-  mortonKernel<<<gridSize(n_, block), block, 0, stream_>>>(devicePoints_, sceneBox_, keys_[0],
-                                                           vals_[0], n_);
+  if (isBoxes)
+    mortonBoxKernel<<<gridSize(n_, block), block, 0, stream_>>>(primBoxes, sceneBox_, keys_[0],
+                                                                vals_[0], n_);
+  else
+    mortonKernel<<<gridSize(n_, block), block, 0, stream_>>>(points, sceneBox_, keys_[0], vals_[0],
+                                                             n_);
   LBVH_CUDA_CHECK(cudaGetLastError());
   mark(3);
 
@@ -283,8 +323,12 @@ void Builder::issueKernels(bool recordEvents) {
   mark(4);
 
   if (algo_ == Algo::OnePass) {
-    onePassKernel<<<gridSize(n_, block), block, 0, stream_>>>(sortedKeys_, devicePoints_,
-                                                              sortedPrims_, n_, nodes_, flags_);
+    if (isBoxes)
+      onePassBoxKernel<<<gridSize(n_, block), block, 0, stream_>>>(sortedKeys_, primBoxes,
+                                                                   sortedPrims_, n_, nodes_, flags_);
+    else
+      onePassKernel<<<gridSize(n_, block), block, 0, stream_>>>(sortedKeys_, points, sortedPrims_,
+                                                                n_, nodes_, flags_);
     LBVH_CUDA_CHECK(cudaGetLastError());
     mark(5);
     mark(6);
@@ -297,8 +341,12 @@ void Builder::issueKernels(bool recordEvents) {
   mark(5);
 
   // Stage 5: refit. One thread per leaf.
-  refitKernel<<<gridSize(n_, block), block, 0, stream_>>>(devicePoints_, sortedPrims_, n_, nodes_,
-                                                          flags_);
+  if (isBoxes)
+    refitBoxKernel<<<gridSize(n_, block), block, 0, stream_>>>(primBoxes, sortedPrims_, n_, nodes_,
+                                                               flags_);
+  else
+    refitKernel<<<gridSize(n_, block), block, 0, stream_>>>(points, sortedPrims_, n_, nodes_,
+                                                            flags_);
   LBVH_CUDA_CHECK(cudaGetLastError());
   mark(6);
 }

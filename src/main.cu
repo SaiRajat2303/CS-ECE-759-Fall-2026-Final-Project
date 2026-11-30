@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "lbvh/builder.h"
+#include "lbvh/mesh.h"
 #include "lbvh/pointgen.h"
 #include "lbvh/tree.h"
 
@@ -31,6 +32,7 @@ struct Options {
   Dist dist = Dist::Uniform;
   uint64_t seed = 1;
   std::string inputFile;  // overrides n/dist/seed when set
+  std::string meshFile;   // PLY triangle mesh: one box per triangle
   int reps = 5;
   int warmup = 2;
   double warmupMs = 200.0;  // keep warming up until this much time has passed
@@ -55,6 +57,7 @@ void usage() {
       "  --dist NAME           uniform | gaussian | clusters | surface | duplicates\n"
       "  --seed S              seed for the generator\n"
       "  --input FILE          read points from an ASCII .xyz file instead\n"
+      "  --mesh FILE.ply       build over a triangle mesh, one box per triangle\n"
       "  --reps R              timed builds per configuration (default 5)\n"
       "  --warmup W            untimed builds per configuration, at least (default 2)\n"
       "  --warmup-ms T         and keep warming up for at least T ms (default 200)\n"
@@ -99,6 +102,7 @@ bool parseOptions(int argc, char** argv, Options& o) {
       if (!parseDist(value(), o.dist)) return false;
     } else if (a == "--seed") o.seed = std::strtoull(value(), nullptr, 10);
     else if (a == "--input") o.inputFile = value();
+    else if (a == "--mesh") o.meshFile = value();
     else if (a == "--reps") o.reps = std::atoi(value());
     else if (a == "--warmup") o.warmup = std::atoi(value());
     else if (a == "--warmup-ms") o.warmupMs = std::atof(value());
@@ -144,6 +148,10 @@ bool parseOptions(int argc, char** argv, Options& o) {
     else if (a == "--csv") o.csvPath = value();
     else return false;
   }
+  if (!o.meshFile.empty() && (!o.inputFile.empty() || o.numQueries > 0)) {
+    std::fprintf(stderr, "--mesh cannot be combined with --input or --query (points only)\n");
+    return false;
+  }
   return o.n >= 2 && o.reps >= 1 && o.warmup >= 0 && o.warmupMs >= 0 && !o.hostMems.empty() && !o.launches.empty() &&
          !o.algos.empty();
 }
@@ -184,8 +192,20 @@ int main(int argc, char** argv) {
 
   // Input points.
   std::vector<Vec3> points;
+  std::vector<AABB> boxes;
   std::string inputName;
-  if (!opt.inputFile.empty()) {
+  const bool isMesh = !opt.meshFile.empty();
+  if (isMesh) {
+    std::string err;
+    if (!loadTriangleBoxes(opt.meshFile, boxes, err) || boxes.size() < 2) {
+      std::fprintf(stderr, "could not read mesh %s: %s\n", opt.meshFile.c_str(), err.c_str());
+      return 1;
+    }
+    const size_t slash = opt.meshFile.find_last_of('/');
+    const std::string file = opt.meshFile.substr(slash == std::string::npos ? 0 : slash + 1);
+    inputName = file.substr(0, file.find_last_of('.'));
+    opt.seed = 0;
+  } else if (!opt.inputFile.empty()) {
     if (!loadXYZ(opt.inputFile, points) || points.size() < 2) {
       std::fprintf(stderr, "could not read at least 2 points from %s\n", opt.inputFile.c_str());
       return 1;
@@ -196,7 +216,7 @@ int main(int argc, char** argv) {
     points = generatePoints(opt.dist, opt.n, opt.seed);
     inputName = distName(opt.dist);
   }
-  const int n = static_cast<int>(points.size());
+  const int n = static_cast<int>(isMesh ? boxes.size() : points.size());
 
   // Provenance.
   char host[256] = "unknown";
@@ -215,7 +235,8 @@ int main(int argc, char** argv) {
   InputFeatures features;
   bool haveReference = false;
   if (opt.verify) {
-    buildReference(points.data(), n, reference);
+    if (isMesh) buildReferenceBoxes(boxes.data(), n, reference);
+    else buildReference(points.data(), n, reference);
     features = computeFeatures(reference);
     haveReference = true;
   }
@@ -264,14 +285,19 @@ int main(int argc, char** argv) {
   int mismatches = 0;
   for (size_t order = 0; order < configs.size(); ++order) {
     const Config& cfg = configs[order];
-    Builder builder(n, cfg.hostMem, cfg.launch, cfg.algo);
+    Builder builder(n, cfg.hostMem, cfg.launch, cfg.algo,
+                    isMesh ? PrimKind::Boxes : PrimKind::Points);
+    auto setInput = [&] {
+      if (isMesh) builder.setBoxes(boxes.data());
+      else builder.setPoints(points.data());
+    };
 
     // Warm-up: at least `warmup` builds and at least `warmupMs` of work, so
     // the GPU clock has come back up after the idle time between
     // configurations (clocks cannot be locked on a shared cluster).
     const auto warmStart = Clock::now();
     for (int w = 0; w < opt.warmup || msSince(warmStart) < opt.warmupMs; ++w) {
-      builder.setPoints(points.data());
+      setInput();
       builder.build();
     }
 
@@ -297,7 +323,7 @@ int main(int argc, char** argv) {
     std::vector<double> setPointsMs(opt.reps);
     for (int r = 0; r < opt.reps; ++r) {
       const auto setStart = Clock::now();
-      builder.setPoints(points.data());
+      setInput();
       setPointsMs[r] = msSince(setStart);
       runs[r] = builder.build(opt.stages);
       if (opt.verifyEvery) checkTree(r);

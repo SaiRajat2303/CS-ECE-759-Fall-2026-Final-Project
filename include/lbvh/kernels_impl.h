@@ -8,6 +8,7 @@
 // Octrees, and k-d Trees", HPG 2012 (and "Thinking Parallel, Part III").
 #pragma once
 
+#include "lbvh/boxes.h"
 #include "lbvh/common.h"
 #include "lbvh/nodes.h"
 
@@ -52,6 +53,12 @@ LBVH_HD LBVH_INLINE void publishStores() {
 
 LBVH_HD LBVH_INLINE int leafIndex(int n, int k) { return n - 1 + k; }
 
+/* The box of one leaf, from either kind of primitive. */
+LBVH_HD LBVH_INLINE AABB loadLeafBox(const Vec3* p) { return pointBox(loadStream(p)); }
+LBVH_HD LBVH_INLINE AABB loadLeafBox(const AABB* b) {
+  return AABB{loadStream(&b->lo), loadStream(&b->hi)};
+}
+
 // ---------------------------------------------------------------------------
 // Stage 2: Morton codes
 // ---------------------------------------------------------------------------
@@ -62,6 +69,13 @@ LBVH_HD LBVH_INLINE void mortonBody(int i, const Vec3* points, const AABB* scene
   const Vec3 p = loadStream(points + i);
   const AABB scene = *sceneBox;  // same 24 bytes for every thread: stays in L1
   keys[i] = mortonCode(p, scene);
+  vals[i] = static_cast<uint32_t>(i);
+}
+
+LBVH_HD LBVH_INLINE void mortonBoxBody(int i, const AABB* boxes, const AABB* centreBounds,
+                                       uint32_t* keys, uint32_t* vals) {
+  const Vec3 c = boxCentre(loadLeafBox(boxes + i));
+  keys[i] = mortonCode(c, *centreBounds);
   vals[i] = static_cast<uint32_t>(i);
 }
 
@@ -143,13 +157,13 @@ LBVH_HD LBVH_INLINE void hierarchyBody(int i, const uint32_t* keys, int n, const
 // thread to arrive stops, the second one merges both children's boxes and
 // moves up. Every internal node is therefore processed exactly once, after
 // both of its children are complete.
-LBVH_HD LBVH_INLINE void refitBody(int i, int n, const Vec3* points, const uint32_t* sortedPrims,
+template <typename Prim>
+LBVH_HD LBVH_INLINE void refitBody(int i, int n, const Prim* prims, const uint32_t* sortedPrims,
                                    const NodeView& nodes, int* flags) {
   const int primIndex = static_cast<int>(loadStream(sortedPrims + i));
-  const Vec3 p = loadStream(points + primIndex);
 
   int cur = leafIndex(n, i);
-  AABB box = pointBox(p);
+  AABB box = loadLeafBox(prims + primIndex);
   node::setChildren(nodes, cur, -1, -1);
   node::setPrim(nodes, cur, primIndex);
   node::setBox(nodes, cur, box);
@@ -187,14 +201,14 @@ LBVH_HD LBVH_INLINE bool isLeftChild(const uint32_t* keys, int n, int first, int
          delta(keys, n, first, keys[first], first - 1);
 }
 
-LBVH_HD LBVH_INLINE void onePassBody(int i, int n, const uint32_t* keys, const Vec3* points,
+template <typename Prim>
+LBVH_HD LBVH_INLINE void onePassBody(int i, int n, const uint32_t* keys, const Prim* prims,
                                      const uint32_t* sortedPrims, const NodeView& nodes,
                                      int* flags) {
   const int primIndex = static_cast<int>(loadStream(sortedPrims + i));
-  const Vec3 point = loadStream(points + primIndex);
 
   const int leaf = leafIndex(n, i);
-  AABB box = pointBox(point);
+  AABB box = loadLeafBox(prims + primIndex);
   node::setChildren(nodes, leaf, -1, -1);
   node::setPrim(nodes, leaf, primIndex);
   node::setBox(nodes, leaf, box);

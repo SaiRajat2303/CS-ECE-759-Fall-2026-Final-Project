@@ -26,6 +26,14 @@ __global__ void refitKernel(const Vec3* points, const uint32_t* sortedPrims, int
 __global__ void onePassKernel(const uint32_t* sortedKeys, const Vec3* points,
                               const uint32_t* sortedPrims, int n, NodeView nodes, int* flags);
 
+/* Versions of the Morton, refit and one-pass kernels for box primitives (triangles). */
+__global__ void mortonBoxKernel(const AABB* boxes, const AABB* centreBounds, uint32_t* keys,
+                                uint32_t* vals, int n);
+__global__ void refitBoxKernel(const AABB* boxes, const uint32_t* sortedPrims, int n,
+                               NodeView nodes, int* flags);
+__global__ void onePassBoxKernel(const uint32_t* sortedKeys, const AABB* boxes,
+                                 const uint32_t* sortedPrims, int n, NodeView nodes, int* flags);
+
 // Fixed query kernel (not tuned). numQueries threads: number of points
 // within the radius of query i.
 __global__ void radiusCountKernel(NodeView nodes, const Vec3* queries, int numQueries,

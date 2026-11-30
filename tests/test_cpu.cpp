@@ -12,6 +12,7 @@
 
 #include "lbvh/export.h"
 #include "lbvh/kernels_impl.h"
+#include "lbvh/mesh.h"
 #include "lbvh/pointgen.h"
 #include "lbvh/tree.h"
 
@@ -39,19 +40,24 @@ std::vector<int> shuffledRange(int count, Rng& rng) {
 // With numThreads > 1 the refit stage runs on real threads, which exercises
 // the atomic hand-off between sibling subtrees.
 void emulateBuild(const std::vector<Vec3>& pts, uint64_t seed, int numThreads, HostTree& out,
-                  std::vector<char>& nodeStorage, bool onePass) {
+                  std::vector<char>& nodeStorage, bool onePass,
+                  const std::vector<AABB>* boxes = nullptr) {
   const int n = static_cast<int>(pts.size());
   Rng rng(seed ^ 0xABCDEFull);
   out.resize(n);
 
   // Stage 1: scene bounds (CUB reduction on the GPU).
   AABB scene = emptyBox();
-  for (int i : shuffledRange(n, rng)) scene = merge(scene, pointBox(pts[i]));
+  for (int i : shuffledRange(n, rng))
+    scene = merge(scene, pointBox(boxes ? boxCentre((*boxes)[i]) : pts[i]));
   out.scene = scene;
 
   // Stage 2: Morton codes.
   std::vector<uint32_t> keys(n), vals(n);
-  for (int i : shuffledRange(n, rng)) mortonBody(i, pts.data(), &scene, keys.data(), vals.data());
+  for (int i : shuffledRange(n, rng)) {
+    if (boxes) mortonBoxBody(i, boxes->data(), &scene, keys.data(), vals.data());
+    else mortonBody(i, pts.data(), &scene, keys.data(), vals.data());
+  }
 
   // Stage 3: stable sort of (key, value) pairs (CUB radix sort on the GPU).
   std::vector<int> order(n);
@@ -77,11 +83,15 @@ void emulateBuild(const std::vector<Vec3>& pts, uint64_t seed, int numThreads, H
   }
 
   // Stage 5: refit, or both stages at once.
-  auto leafWork = [&](int i) {
+  auto runLeaf = [&](int i, const auto* prims) {
     if (onePass)
-      onePassBody(i, n, out.keys.data(), pts.data(), out.prims.data(), view, flags.data());
+      onePassBody(i, n, out.keys.data(), prims, out.prims.data(), view, flags.data());
     else
-      refitBody(i, n, pts.data(), out.prims.data(), view, flags.data());
+      refitBody(i, n, prims, out.prims.data(), view, flags.data());
+  };
+  auto leafWork = [&](int i) {
+    if (boxes) runLeaf(i, boxes->data());
+    else runLeaf(i, pts.data());
   };
   const std::vector<int> leafOrder = shuffledRange(n, rng);
   if (numThreads <= 1) {
@@ -139,6 +149,25 @@ void checkBuild(Dist dist, int n, uint64_t seed, int numThreads, bool onePass) {
 
 }  // namespace
 
+/* Box primitives with random sizes around the generated points, standing in for triangles. */
+void checkBoxBuild(Dist dist, int n, uint64_t seed, int numThreads, bool onePass) {
+  const std::vector<Vec3> pts = generatePoints(dist, n, seed);
+  Rng rng(seed + 1234);
+  std::vector<AABB> boxes(n);
+  for (int i = 0; i < n; ++i) {
+    const Vec3& p = pts[i];
+    boxes[i] = {{p.x - 0.05f * rng.uniform(), p.y - 0.01f * rng.uniform(), p.z - 0.02f * rng.uniform()},
+                {p.x + 0.05f * rng.uniform(), p.y + 0.01f * rng.uniform(), p.z + 0.02f * rng.uniform()}};
+  }
+  HostTree got, want;
+  std::vector<char> storage;
+  emulateBuild(pts, seed, numThreads, got, storage, onePass, &boxes);
+  buildReferenceBoxes(boxes.data(), n, want);
+  std::string why;
+  if (!validateTree(got, why)) fail("validate boxes", dist, n, seed, why);
+  if (!compareTrees(got, want, why)) fail("compare boxes", dist, n, seed, why);
+}
+
 int runAll(bool onePass) {
   failures = 0;
   const Dist dists[] = {Dist::Uniform, Dist::Gaussian, Dist::Clusters, Dist::Surface,
@@ -156,6 +185,12 @@ int runAll(bool onePass) {
     checkBuild(d, 200000, 8, 4, onePass);  // bottom-up pass on 4 real threads
     checkBuild(d, 50000, 9, 8, onePass);
     cases += 3;
+    for (int n : {2, 3, 17, 257, 4096}) {
+      checkBoxBuild(d, n, 3, 1, onePass);
+      ++cases;
+    }
+    checkBoxBuild(d, 100000, 5, 4, onePass);
+    ++cases;
   }
 
   // Degenerate inputs: all points identical; points on a line; points on a plane.

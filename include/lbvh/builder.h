@@ -35,6 +35,11 @@ enum class LaunchMode {
   Graph,     // kernels recorded once into a CUDA Graph, replayed with one call
 };
 
+enum class PrimKind {
+  Points,
+  Boxes,  // one box per triangle
+};
+
 enum class Algo {
   Karras,   // hierarchy pass, then bottom-up refit
   OnePass,  // both in a single bottom-up pass
@@ -58,7 +63,8 @@ struct BuildTimes {
 
 class Builder {
  public:
-  Builder(int n, HostMem hostMem, LaunchMode launch, Algo algo = Algo::Karras);
+  Builder(int n, HostMem hostMem, LaunchMode launch, Algo algo = Algo::Karras,
+          PrimKind kind = PrimKind::Points);
   ~Builder();
   Builder(const Builder&) = delete;
   Builder& operator=(const Builder&) = delete;
@@ -68,6 +74,8 @@ class Builder {
   // the CPU" and is not part of the timed build. For unified memory it also
   // brings the pages back to the host, so each build pays the migration again.
   void setPoints(const Vec3* points);
+  /* The same, for a Builder made with PrimKind::Boxes. */
+  void setBoxes(const AABB* boxes);
 
   // Runs transfer + the five stages and waits for the GPU to finish.
   BuildTimes build(bool recordStageTimes = false);
@@ -90,6 +98,8 @@ class Builder {
   size_t graphNodeCount() const { return graphNodeCount_; }
 
  private:
+  size_t primBytes() const;
+  void setPrims(const void* prims);
   void issueTransfer();
   void issueKernels(bool recordEvents);
   void captureGraph();
@@ -98,11 +108,12 @@ class Builder {
   HostMem hostMem_;
   LaunchMode launch_;
   Algo algo_;
+  PrimKind kind_;
   int device_ = 0;
   cudaStream_t stream_ = nullptr;
 
-  Vec3* hostPoints_ = nullptr;    // pageable, pinned or managed
-  Vec3* devicePoints_ = nullptr;  // device copy, or the managed buffer itself
+  char* hostPrims_ = nullptr;    // pageable, pinned or managed; points or boxes
+  char* devicePrims_ = nullptr;  // device copy, or the managed buffer itself
   AABB* sceneBox_ = nullptr;
   uint32_t* keys_[2] = {nullptr, nullptr};
   uint32_t* vals_[2] = {nullptr, nullptr};
