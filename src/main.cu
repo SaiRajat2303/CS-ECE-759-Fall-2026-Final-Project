@@ -37,6 +37,7 @@ struct Options {
   std::vector<HostMem> hostMems{HostMem::Pageable, HostMem::Pinned, HostMem::Unified,
                                 HostMem::UnifiedPrefetch};
   std::vector<LaunchMode> launches{LaunchMode::Separate, LaunchMode::Graph};
+  std::vector<Algo> algos{Algo::Karras};
   bool verify = false;
   bool verifyEvery = false;
   bool stages = false;
@@ -59,6 +60,7 @@ void usage() {
       "  --warmup-ms T         and keep warming up for at least T ms (default 200)\n"
       "  --hostmem LIST        all, or comma list of pageable,pinned,unified,unified_prefetch\n"
       "  --launch LIST         all, or comma list of separate,graph\n"
+      "  --algo LIST           all, or comma list of karras,onepass (default karras)\n"
       "  --stages              per-stage times from CUDA events (separate launches only)\n"
       "  --verify              compare every configuration's tree with the CPU reference\n"
       "  --verify-every        like --verify, but check the tree after every timed build\n"
@@ -120,6 +122,18 @@ bool parseOptions(int argc, char** argv, Options& o) {
           o.launches.push_back(m);
         }
       }
+    } else if (a == "--algo") {
+      const std::string v = value();
+      if (v == "all") {
+        o.algos = {Algo::Karras, Algo::OnePass};
+      } else {
+        o.algos.clear();
+        for (const auto& part : splitList(v)) {
+          Algo x;
+          if (!parseAlgo(part, x)) return false;
+          o.algos.push_back(x);
+        }
+      }
     } else if (a == "--stages") o.stages = true;
     else if (a == "--verify") o.verify = true;
     else if (a == "--verify-every") o.verify = o.verifyEvery = true;
@@ -130,11 +144,12 @@ bool parseOptions(int argc, char** argv, Options& o) {
     else if (a == "--csv") o.csvPath = value();
     else return false;
   }
-  return o.n >= 2 && o.reps >= 1 && o.warmup >= 0 && o.warmupMs >= 0 && !o.hostMems.empty() && !o.launches.empty();
+  return o.n >= 2 && o.reps >= 1 && o.warmup >= 0 && o.warmupMs >= 0 && !o.hostMems.empty() && !o.launches.empty() &&
+         !o.algos.empty();
 }
 
 const char* kCsvHeader =
-    "host,gpu,block_size,layout,stream_hint,reg_cap,host_mem,launch,input,n,seed,"
+    "host,gpu,block_size,layout,stream_hint,reg_cap,host_mem,launch,algo,input,n,seed,"
     "config_order,rep,total_ms,set_points_ms,transfer_ms,bounds_ms,morton_ms,sort_ms,hierarchy_ms,refit_ms,"
     "graph_setup_ms,graph_nodes,verified,query_ms,query_count,query_hits,"
     "extent_x,extent_y,extent_z,dup_frac,cell_frac,max_cell_frac,device_mb\n";
@@ -229,10 +244,12 @@ int main(int argc, char** argv) {
   struct Config {
     HostMem hostMem;
     LaunchMode launch;
+    Algo algo;
   };
   std::vector<Config> configs;
   for (HostMem m : opt.hostMems)
-    for (LaunchMode l : opt.launches) configs.push_back({m, l});
+    for (LaunchMode l : opt.launches)
+      for (Algo x : opt.algos) configs.push_back({m, l, x});
   if (opt.shuffle) {
     Rng rng(opt.seed * 7919 + static_cast<uint64_t>(getpid()));
     for (size_t i = configs.size() - 1; i > 0; --i)
@@ -247,7 +264,7 @@ int main(int argc, char** argv) {
   int mismatches = 0;
   for (size_t order = 0; order < configs.size(); ++order) {
     const Config& cfg = configs[order];
-    Builder builder(n, cfg.hostMem, cfg.launch);
+    Builder builder(n, cfg.hostMem, cfg.launch, cfg.algo);
 
     // Warm-up: at least `warmup` builds and at least `warmupMs` of work, so
     // the GPU clock has come back up after the idle time between
@@ -267,8 +284,9 @@ int main(int argc, char** argv) {
       if (verified != 0) verified = same ? 1 : 0;
       if (!same) {
         ++mismatches;
-        std::fprintf(stderr, "MISMATCH host_mem=%s launch=%s rep=%d: %s\n",
-                     hostMemName(cfg.hostMem), launchModeName(cfg.launch), rep, why.c_str());
+        std::fprintf(stderr, "MISMATCH host_mem=%s launch=%s algo=%s rep=%d: %s\n",
+                     hostMemName(cfg.hostMem), launchModeName(cfg.launch), algoName(cfg.algo), rep,
+                     why.c_str());
       }
     };
 
@@ -325,12 +343,13 @@ int main(int argc, char** argv) {
     for (int r = 0; r < opt.reps; ++r) {
       const BuildTimes& t = runs[r];
       std::fprintf(out,
-                   "%s,%s,%d,%s,%s,%d,%s,%s,%s,%d,%llu,%zu,%d,"
+                   "%s,%s,%d,%s,%s,%d,%s,%s,%s,%s,%d,%llu,%zu,%d,"
                    "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
                    "%.6f,%zu,%d,%.6f,%zu,%lld,"
                    "%.6g,%.6g,%.6g,%.6f,%.6f,%.6f,%.2f\n",
                    host, prop.name, LBVH_BLOCK_SIZE, layoutName(), streamHintName(), LBVH_REG_CAP,
-                   hostMemName(cfg.hostMem), launchModeName(cfg.launch), inputName.c_str(), n,
+                   hostMemName(cfg.hostMem), launchModeName(cfg.launch), algoName(cfg.algo),
+                   inputName.c_str(), n,
                    static_cast<unsigned long long>(opt.seed), order, r,
                    t.totalMs, setPointsMs[r], t.transferMs, t.boundsMs, t.mortonMs, t.sortMs, t.hierarchyMs,
                    t.refitMs,

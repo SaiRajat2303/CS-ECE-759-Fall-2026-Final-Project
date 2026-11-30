@@ -67,6 +67,15 @@ const char* hostMemName(HostMem m) {
 
 const char* launchModeName(LaunchMode m) { return m == LaunchMode::Graph ? "graph" : "separate"; }
 
+const char* algoName(Algo a) { return a == Algo::OnePass ? "onepass" : "karras"; }
+
+bool parseAlgo(const std::string& s, Algo& a) {
+  if (s == "karras") a = Algo::Karras;
+  else if (s == "onepass") a = Algo::OnePass;
+  else return false;
+  return true;
+}
+
 bool parseHostMem(const std::string& s, HostMem& m) {
   if (s == "pageable") m = HostMem::Pageable;
   else if (s == "pinned") m = HostMem::Pinned;
@@ -87,8 +96,8 @@ bool parseLaunchMode(const std::string& s, LaunchMode& m) {
 // Construction: allocate everything once, outside the timed build
 // ---------------------------------------------------------------------------
 
-Builder::Builder(int n, HostMem hostMem, LaunchMode launch)
-    : n_(n), hostMem_(hostMem), launch_(launch) {
+Builder::Builder(int n, HostMem hostMem, LaunchMode launch, Algo algo)
+    : n_(n), hostMem_(hostMem), launch_(launch), algo_(algo) {
   if (n < 2) {
     std::fprintf(stderr, "lbvh::Builder needs at least 2 points (got %d)\n", n);
     std::exit(1);
@@ -142,6 +151,9 @@ Builder::Builder(int n, HostMem hostMem, LaunchMode launch)
   deviceAlloc(nodeStorage_, nodeStorageBytes(numNodes));
   nodes_ = makeNodeView(nodeStorage_, numNodes);
   deviceAlloc(flags_, static_cast<size_t>(n_ - 1) * sizeof(int));
+  /* The one-pass kernel restores -1 as it goes, so one fill covers every later build. */
+  if (algo_ == Algo::OnePass)
+    LBVH_CUDA_CHECK(cudaMemset(flags_, 0xFF, static_cast<size_t>(n_ - 1) * sizeof(int)));
 
   // CUB needs scratch memory. Ask each algorithm how much (first call, with a
   // null pointer) and allocate it here, so no allocation happens in the build.
@@ -270,6 +282,15 @@ void Builder::issueKernels(bool recordEvents) {
   sortedPrims_ = vals.Current();
   mark(4);
 
+  if (algo_ == Algo::OnePass) {
+    onePassKernel<<<gridSize(n_, block), block, 0, stream_>>>(sortedKeys_, devicePoints_,
+                                                              sortedPrims_, n_, nodes_, flags_);
+    LBVH_CUDA_CHECK(cudaGetLastError());
+    mark(5);
+    mark(6);
+    return;
+  }
+
   // Stage 4: hierarchy. One thread per internal node.
   hierarchyKernel<<<gridSize(n_ - 1, block), block, 0, stream_>>>(sortedKeys_, n_, nodes_, flags_);
   LBVH_CUDA_CHECK(cudaGetLastError());
@@ -324,6 +345,10 @@ BuildTimes Builder::build(bool recordStageTimes) {
     times.sortMs = ms[3];
     times.hierarchyMs = ms[4];
     times.refitMs = ms[5];
+    if (algo_ == Algo::OnePass) {
+      times.hierarchyMs = 0;
+      times.refitMs = ms[4];
+    }
   }
   return times;
 }

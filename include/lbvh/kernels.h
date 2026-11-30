@@ -22,6 +22,10 @@ __global__ void hierarchyKernel(const uint32_t* sortedKeys, int n, NodeView node
 __global__ void refitKernel(const Vec3* points, const uint32_t* sortedPrims, int n, NodeView nodes,
                             int* flags);
 
+/* Stages 4 and 5 in one launch. n threads; flags must hold -1 on entry and does again on exit. */
+__global__ void onePassKernel(const uint32_t* sortedKeys, const Vec3* points,
+                              const uint32_t* sortedPrims, int n, NodeView nodes, int* flags);
+
 // Fixed query kernel (not tuned). numQueries threads: number of points
 // within the radius of query i.
 __global__ void radiusCountKernel(NodeView nodes, const Vec3* queries, int numQueries,

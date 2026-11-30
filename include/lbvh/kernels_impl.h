@@ -35,6 +35,14 @@ LBVH_HD LBVH_INLINE int atomicFetchInc(int* p) {
 #endif
 }
 
+LBVH_HD LBVH_INLINE int atomicSwap(int* p, int v) {
+#if defined(__CUDA_ARCH__)
+  return atomicExch(p, v);
+#else
+  return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST);
+#endif
+}
+
 // Make this thread's earlier stores visible to all other threads.
 LBVH_HD LBVH_INLINE void publishStores() {
 #if defined(__CUDA_ARCH__)
@@ -163,6 +171,62 @@ LBVH_HD LBVH_INLINE void refitBody(int i, int n, const Vec3* points, const uint3
 
     cur = parent;
     parent = node::parent(nodes, cur);
+  }
+}
+
+/*
+ * One-pass build: stages 4 and 5 in a single bottom-up walk (Apetrei 2014), writing the same node numbering as hierarchyBody, so the finished tree is identical.
+ * Thread i starts at leaf i. A finished node covers keys [first, last]. Its parent splits at p = last (the node is a left child) or p = first - 1 (right child), whichever neighbouring key pair shares the longer prefix.
+ * That side also gives the node's index: a left child is internal node `last`, a right child is internal node `first`, and the root is node 0.
+ * flags[p] must be -1 before the build. The first child to arrive leaves its far end there and stops; the second takes it, restores -1, and builds the parent.
+ */
+LBVH_HD LBVH_INLINE bool isLeftChild(const uint32_t* keys, int n, int first, int last) {
+  if (first == 0) return true;
+  if (last == n - 1) return false;
+  return delta(keys, n, last, keys[last], last + 1) >
+         delta(keys, n, first, keys[first], first - 1);
+}
+
+LBVH_HD LBVH_INLINE void onePassBody(int i, int n, const uint32_t* keys, const Vec3* points,
+                                     const uint32_t* sortedPrims, const NodeView& nodes,
+                                     int* flags) {
+  const int primIndex = static_cast<int>(loadStream(sortedPrims + i));
+  const Vec3 point = loadStream(points + primIndex);
+
+  const int leaf = leafIndex(n, i);
+  AABB box = pointBox(point);
+  node::setChildren(nodes, leaf, -1, -1);
+  node::setPrim(nodes, leaf, primIndex);
+  node::setBox(nodes, leaf, box);
+
+  int first = i, last = i;
+  bool isLeft = isLeftChild(keys, n, first, last);
+  for (;;) {
+    const int split = isLeft ? last : first - 1;
+    publishStores();
+    const int otherEnd = atomicSwap(&flags[split], isLeft ? first : last);
+    if (otherEnd < 0) return;  // first to arrive: stop
+    flags[split] = -1;
+
+    if (isLeft) last = otherEnd;
+    else first = otherEnd;
+    const int leftChild = (first == split) ? leafIndex(n, split) : split;
+    const int rightChild = (last == split + 1) ? leafIndex(n, split + 1) : split + 1;
+    box = merge(box, node::boxShared(nodes, isLeft ? rightChild : leftChild));
+
+    const bool isRoot = first == 0 && last == n - 1;
+    if (!isRoot) isLeft = isLeftChild(keys, n, first, last);
+    const int self = isRoot ? 0 : (isLeft ? last : first);
+
+    node::setChildren(nodes, self, leftChild, rightChild);
+    node::setPrim(nodes, self, -1);
+    node::setBox(nodes, self, box);
+    node::setParent(nodes, leftChild, self);
+    node::setParent(nodes, rightChild, self);
+    if (isRoot) {
+      node::setParent(nodes, 0, -1);
+      return;
+    }
   }
 }
 

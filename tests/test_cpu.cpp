@@ -39,7 +39,7 @@ std::vector<int> shuffledRange(int count, Rng& rng) {
 // With numThreads > 1 the refit stage runs on real threads, which exercises
 // the atomic hand-off between sibling subtrees.
 void emulateBuild(const std::vector<Vec3>& pts, uint64_t seed, int numThreads, HostTree& out,
-                  std::vector<char>& nodeStorage) {
+                  std::vector<char>& nodeStorage, bool onePass) {
   const int n = static_cast<int>(pts.size());
   Rng rng(seed ^ 0xABCDEFull);
   out.resize(n);
@@ -70,26 +70,35 @@ void emulateBuild(const std::vector<Vec3>& pts, uint64_t seed, int numThreads, H
   std::vector<int> flags(n - 1, 0x5A5A5A5A);
 
   // Stage 4: hierarchy.
-  for (int i : shuffledRange(n - 1, rng)) hierarchyBody(i, out.keys.data(), n, view, flags.data());
+  if (onePass) {
+    std::fill(flags.begin(), flags.end(), -1);
+  } else {
+    for (int i : shuffledRange(n - 1, rng)) hierarchyBody(i, out.keys.data(), n, view, flags.data());
+  }
 
-  // Stage 5: refit.
+  // Stage 5: refit, or both stages at once.
+  auto leafWork = [&](int i) {
+    if (onePass)
+      onePassBody(i, n, out.keys.data(), pts.data(), out.prims.data(), view, flags.data());
+    else
+      refitBody(i, n, pts.data(), out.prims.data(), view, flags.data());
+  };
   const std::vector<int> leafOrder = shuffledRange(n, rng);
   if (numThreads <= 1) {
-    for (int i : leafOrder) refitBody(i, n, pts.data(), out.prims.data(), view, flags.data());
+    for (int i : leafOrder) leafWork(i);
   } else {
     std::vector<std::thread> workers;
     for (int w = 0; w < numThreads; ++w) {
       workers.emplace_back([&, w] {
-        for (size_t k = w; k < leafOrder.size(); k += numThreads)
-          refitBody(leafOrder[k], n, pts.data(), out.prims.data(), view, flags.data());
+        for (size_t k = w; k < leafOrder.size(); k += numThreads) leafWork(leafOrder[k]);
       });
     }
     for (auto& t : workers) t.join();
   }
 
   for (int f : flags) {
-    if (f != 2) {
-      std::printf("FAIL: an internal node was visited %d times instead of 2\n", f);
+    if (f != (onePass ? -1 : 2)) {
+      std::printf("FAIL: an internal node's counter ended at %d\n", f);
       ++failures;
       break;
     }
@@ -97,11 +106,11 @@ void emulateBuild(const std::vector<Vec3>& pts, uint64_t seed, int numThreads, H
   exportNodes(view, n, out);
 }
 
-void checkBuild(Dist dist, int n, uint64_t seed, int numThreads) {
+void checkBuild(Dist dist, int n, uint64_t seed, int numThreads, bool onePass) {
   const std::vector<Vec3> pts = generatePoints(dist, n, seed);
   HostTree got, want;
   std::vector<char> storage;
-  emulateBuild(pts, seed, numThreads, got, storage);
+  emulateBuild(pts, seed, numThreads, got, storage, onePass);
   buildReference(pts.data(), n, want);
 
   std::string why;
@@ -130,7 +139,8 @@ void checkBuild(Dist dist, int n, uint64_t seed, int numThreads) {
 
 }  // namespace
 
-int main() {
+int runAll(bool onePass) {
+  failures = 0;
   const Dist dists[] = {Dist::Uniform, Dist::Gaussian, Dist::Clusters, Dist::Surface,
                         Dist::Duplicates};
   const int sizes[] = {2, 3, 4, 5, 7, 8, 16, 17, 31, 100, 257, 1000, 4096, 20000};
@@ -138,13 +148,13 @@ int main() {
   for (Dist d : dists) {
     for (int n : sizes) {
       for (uint64_t seed = 1; seed <= 4; ++seed) {
-        checkBuild(d, n, seed, 1);
+        checkBuild(d, n, seed, 1, onePass);
         ++cases;
       }
     }
-    checkBuild(d, 200000, 7, 1);
-    checkBuild(d, 200000, 8, 4);  // refit on 4 real threads
-    checkBuild(d, 50000, 9, 8);
+    checkBuild(d, 200000, 7, 1, onePass);
+    checkBuild(d, 200000, 8, 4, onePass);  // bottom-up pass on 4 real threads
+    checkBuild(d, 50000, 9, 8, onePass);
     cases += 3;
   }
 
@@ -161,7 +171,7 @@ int main() {
     const std::vector<Vec3>* inputs[] = {&same, &line, &plane};
     const char* names[] = {"identical", "line", "plane"};
     for (int k = 0; k < 3; ++k) {
-      emulateBuild(*inputs[k], 11, 1, got, storage);
+      emulateBuild(*inputs[k], 11, 1, got, storage, onePass);
       buildReference(inputs[k]->data(), 1000, want);
       if (!validateTree(got, why) || !compareTrees(got, want, why)) {
         std::printf("FAIL degenerate input '%s': %s\n", names[k], why.c_str());
@@ -171,6 +181,13 @@ int main() {
     }
   }
 
-  std::printf("layout=%s: %d cases, %d failures\n", layoutName(), cases, failures);
-  return failures == 0 ? 0 : 1;
+  std::printf("layout=%s algo=%s: %d cases, %d failures\n", layoutName(),
+              onePass ? "onepass" : "karras", cases, failures);
+  return failures;
+}
+
+int main() {
+  const int karras = runAll(false);
+  const int onePass = runAll(true);
+  return karras + onePass == 0 ? 0 : 1;
 }

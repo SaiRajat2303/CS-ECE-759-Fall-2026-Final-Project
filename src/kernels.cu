@@ -31,6 +31,13 @@ refitKernel(const Vec3* points, const uint32_t* sortedPrims, int n, NodeView nod
   if (i < n) refitBody(i, n, points, sortedPrims, nodes, flags);
 }
 
+__global__ void __launch_bounds__(LBVH_BLOCK_SIZE)
+onePassKernel(const uint32_t* sortedKeys, const Vec3* points, const uint32_t* sortedPrims, int n,
+              NodeView nodes, int* flags) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) onePassBody(i, n, sortedKeys, points, sortedPrims, nodes, flags);
+}
+
 __global__ void __launch_bounds__(kQueryBlockSize)
 radiusCountKernel(NodeView nodes, const Vec3* queries, int numQueries, float radiusSquared,
                   int* counts) {

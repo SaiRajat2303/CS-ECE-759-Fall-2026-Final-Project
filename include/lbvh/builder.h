@@ -14,6 +14,7 @@
 
 #include <cuda_runtime.h>
 
+#include <string>
 #include <vector>
 
 #include "lbvh/common.h"
@@ -34,6 +35,13 @@ enum class LaunchMode {
   Graph,     // kernels recorded once into a CUDA Graph, replayed with one call
 };
 
+enum class Algo {
+  Karras,   // hierarchy pass, then bottom-up refit
+  OnePass,  // both in a single bottom-up pass
+};
+
+const char* algoName(Algo a);
+bool parseAlgo(const std::string& s, Algo& a);
 const char* hostMemName(HostMem m);
 const char* launchModeName(LaunchMode m);
 bool parseHostMem(const std::string& s, HostMem& m);
@@ -43,13 +51,14 @@ struct BuildTimes {
   double totalMs = 0;  // wall clock: from the first call until the GPU is done
   // Per-stage GPU times from CUDA events. Only filled when build(true) is
   // used in Separate launch mode; otherwise -1.
+  // With Algo::OnePass, hierarchyMs is 0 and refitMs holds the single kernel.
   double transferMs = -1, boundsMs = -1, mortonMs = -1, sortMs = -1, hierarchyMs = -1,
          refitMs = -1;
 };
 
 class Builder {
  public:
-  Builder(int n, HostMem hostMem, LaunchMode launch);
+  Builder(int n, HostMem hostMem, LaunchMode launch, Algo algo = Algo::Karras);
   ~Builder();
   Builder(const Builder&) = delete;
   Builder& operator=(const Builder&) = delete;
@@ -88,6 +97,7 @@ class Builder {
   int n_;
   HostMem hostMem_;
   LaunchMode launch_;
+  Algo algo_;
   int device_ = 0;
   cudaStream_t stream_ = nullptr;
 
