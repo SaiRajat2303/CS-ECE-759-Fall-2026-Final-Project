@@ -91,6 +91,42 @@ ncu --import bvh_explode_ncu.ncu-rep --page details --section MemoryWorkloadAnal
 Registers and stack size per kernel need no GPU: `make ptxinfo` (point-cloud kernels), or add
 `-Xptxas -v` to the nvcc flags.
 
+## Knob sweep: one knob at a time
+
+`test/run/knob_sweep.sh` compiles and runs everything inside one Slurm job. It varies each knob
+from the main README separately, with the others at their baseline
+(block 256, `aos`, `pageable`, `separate`), over the same 5 frames in the same order.
+
+```bash
+sbatch test/run/knob_sweep.sh
+sbatch --export=ALL,KNOBS="block_size launch_mode",MODE=wave test/run/knob_sweep.sh
+sbatch --export=ALL,NCU=1 test/run/knob_sweep.sh     # adds occupancy/memory reports
+```
+
+```
+results/knobs_<job id>/
+  run_info.txt  summary.csv  build_b<block>_<layout>.log
+  block_size/    128, 256, 512, 1024
+  node_layout/   aos, soa
+  host_memory/   pageable, pinned, unified, unified_prefetch
+  launch_mode/   separate, graph
+```
+
+Each value has `<value>.nsys-rep`, `<value>.csv`, `<value>.log` and `<value>_stats/`
+(`nsys stats` tables as CSV). `summary.csv` joins all per-frame CSVs, with `knob` and `value`
+in front. The baseline is rerun in every folder; differences between those runs are noise.
+
+| Knob | Column to compare |
+| --- | --- |
+| block_size, node_layout | `update_ms` (build/refit GPU time); for node_layout also `cam_ms`, `rnd_ms` |
+| host_memory | `build_wall_ms` (upload through build completion) and `upload_ms`. Plain `unified` has no upload: its page faults land in `update_ms` |
+| launch_mode | `build_wall_ms`; `graph_setup_ms` is the one-time cost per BVH. nsys shows a graph as one entry, unless submitted with `GRAPH_TRACE=node` (per-kernel times, more overhead) |
+
+Block size applies to the build and refit kernels only; tracing always uses 128.
+Frame 0 includes first-use costs (and both strategies build), so look at frames 1-4 for
+steady state. Page-fault tracing is on for all host_memory runs, so compare absolute times
+only within a knob's folder.
+
 ## By hand
 
 ```bash

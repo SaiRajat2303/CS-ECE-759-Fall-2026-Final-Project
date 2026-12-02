@@ -12,7 +12,11 @@
 //   4. hierarchy                       lbvh::hierarchyKernel  (kernels.cu)
 //   5. refit with triangle boxes       refitTriKernel         (tri_impl.h)
 // update() keeps the topology and only redoes stages 0 and 5 (refit).
+// Launch mode: separate by default; after prepareGraphs(), build() and update()
+// each replay a CUDA Graph with one launch.
 #pragma once
+
+#include <chrono>
 
 #include <cub/cub.cuh>
 #include <thrust/iterator/counting_iterator.h>
@@ -108,6 +112,10 @@ struct UserBVH {
   double* dSah = nullptr;
   unsigned long long* dVisits = nullptr;
   bool built = false;
+  // CUDA Graph launch mode; null when stages are launched separately.
+  cudaGraph_t buildGraph = nullptr, updateGraph = nullptr;
+  cudaGraphExec_t buildExec = nullptr, updateExec = nullptr;
+  double graphSetupMs = 0;
 
   int numNodes() const { return 2 * n - 1; }
 
@@ -150,9 +158,40 @@ struct UserBVH {
     CUDA_CHECK(cudaMalloc(&dSahTemp, sahTempBytes ? sahTempBytes : 1));
   }
 
+  // Switches to graph launch mode: records build and refit once, for these
+  // buffers (the addresses are baked into the graphs). Runs nothing on the GPU.
+  void prepareGraphs(const float3* dVerts, const int3* dTris, cudaStream_t s) {
+    if (n < 2) return;  // the one-triangle build synchronizes, which capture forbids
+    const auto start = std::chrono::steady_clock::now();
+    CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+    issueBuild(dVerts, dTris, s);  // also sets dSortedPrims, which the refit graph reads
+    CUDA_CHECK(cudaStreamEndCapture(s, &buildGraph));
+    CUDA_CHECK(cudaGraphInstantiate(&buildExec, buildGraph, 0));
+    CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+    issueUpdate(dVerts, dTris, s);
+    CUDA_CHECK(cudaStreamEndCapture(s, &updateGraph));
+    CUDA_CHECK(cudaGraphInstantiate(&updateExec, updateGraph, 0));
+    graphSetupMs = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - start).count();
+  }
+
   // Full build from scratch: stages 0-5.
   void build(const float3* dVerts, const int3* dTris, int numVerts, int numTris, cudaStream_t s) {
     (void)numVerts; (void)numTris;
+    if (buildExec) CUDA_CHECK(cudaGraphLaunch(buildExec, s));
+    else issueBuild(dVerts, dTris, s);
+    built = true;
+  }
+
+  // Dynamic update: keep the Morton order and topology from the last build,
+  // recompute triangle boxes for the new vertices and refit bottom-up.
+  void update(const float3* dVerts, const int3* dTris, int numVerts, int numTris, cudaStream_t s) {
+    if (!built) { build(dVerts, dTris, numVerts, numTris, s); return; }
+    if (updateExec) CUDA_CHECK(cudaGraphLaunch(updateExec, s));
+    else issueUpdate(dVerts, dTris, s);
+  }
+
+  void issueBuild(const float3* dVerts, const int3* dTris, cudaStream_t s) {
     const int block = LBVH_BLOCK_SIZE;
     const auto* verts = reinterpret_cast<const lbvh::Vec3*>(dVerts);
     const auto* tris = reinterpret_cast<const lbvh::Tri*>(dTris);
@@ -183,13 +222,9 @@ struct UserBVH {
     tribvh::refitTriKernel<<<tribvh::gridFor(n, block), block, 0, s>>>(dTriBoxes, dSortedPrims, n,
                                                                         nodes, dFlags);
     CUDA_CHECK(cudaGetLastError());
-    built = true;
   }
 
-  // Dynamic update: keep the Morton order and topology from the last build,
-  // recompute triangle boxes for the new vertices and refit bottom-up.
-  void update(const float3* dVerts, const int3* dTris, int numVerts, int numTris, cudaStream_t s) {
-    if (!built) { build(dVerts, dTris, numVerts, numTris, s); return; }
+  void issueUpdate(const float3* dVerts, const int3* dTris, cudaStream_t s) {
     const int block = LBVH_BLOCK_SIZE;
     tribvh::triBoundsKernel<<<tribvh::gridFor(n, block), block, 0, s>>>(
         reinterpret_cast<const lbvh::Vec3*>(dVerts), reinterpret_cast<const lbvh::Tri*>(dTris),
@@ -248,6 +283,10 @@ struct UserBVH {
   }
 
   void destroy() {
+    if (buildExec) cudaGraphExecDestroy(buildExec);
+    if (updateExec) cudaGraphExecDestroy(updateExec);
+    if (buildGraph) cudaGraphDestroy(buildGraph);
+    if (updateGraph) cudaGraphDestroy(updateGraph);
     cudaFree(dTriBoxes); cudaFree(dCentroids); cudaFree(dSceneBox);
     for (int k = 0; k < 2; ++k) { cudaFree(dKeys[k]); cudaFree(dVals[k]); }
     cudaFree(dNodeStorage); cudaFree(dFlags);

@@ -54,7 +54,21 @@ if(CMAKE_CUDA_COMPILER)
   # and hierarchy kernels come from src/kernels.cu; the triangle-specific
   # kernels are in include/lbvh/tri_impl.h, wrapped by lbvh_user_bvh.cuh.
   set(LBVH_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE PATH "LBVH repository root")
-  set(LBVH_DEFS LBVH_BLOCK_SIZE=256 LBVH_LAYOUT_SOA=0 LBVH_STREAM_HINT_CG=0)
+  # Compile-time knobs (see the main README):
+  #   -DLBVH_BLOCK_SIZE=128|256|512|1024   -DLBVH_LAYOUT=aos|soa
+  set(LBVH_BLOCK_SIZE 256 CACHE STRING "Threads per block: 128, 256, 512 or 1024")
+  set(LBVH_LAYOUT aos CACHE STRING "Node layout: aos or soa")
+  if(NOT LBVH_BLOCK_SIZE MATCHES "^(128|256|512|1024)$")
+    message(FATAL_ERROR "LBVH_BLOCK_SIZE must be 128, 256, 512 or 1024 (got '${LBVH_BLOCK_SIZE}')")
+  endif()
+  if(LBVH_LAYOUT STREQUAL "soa")
+    set(LBVH_SOA 1)
+  elseif(LBVH_LAYOUT STREQUAL "aos")
+    set(LBVH_SOA 0)
+  else()
+    message(FATAL_ERROR "LBVH_LAYOUT must be aos or soa (got '${LBVH_LAYOUT}')")
+  endif()
+  set(LBVH_DEFS LBVH_BLOCK_SIZE=${LBVH_BLOCK_SIZE} LBVH_LAYOUT_SOA=${LBVH_SOA} LBVH_STREAM_HINT_CG=0)
 
   add_executable(bvh_cuda_bench bvh_cuda_bench.cu ${LBVH_ROOT}/src/kernels.cu)
   target_include_directories(bvh_cuda_bench PRIVATE ${LBVH_ROOT}/include)

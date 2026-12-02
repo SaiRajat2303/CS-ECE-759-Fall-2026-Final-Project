@@ -15,6 +15,9 @@
 //                  --first F     index of first frame file  (default 0)
 //                  --label NAME  run name (e.g. the animation mode): shown in
 //                                the NVTX ranges and as the CSV's first column
+//                  --hostmem M   pageable (default) | pinned | unified | unified_prefetch:
+//                                how each frame's vertices reach the GPU
+//                  --launch M    separate (default) | graph: how build/refit is launched
 //
 // The UserBVH adapter (lbvh_user_bvh.cuh) plugs in the LBVH from include/lbvh/.
 // Everything else (loading, ray generation, timing, correctness check, CSV)
@@ -25,10 +28,12 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -153,25 +158,94 @@ struct GpuTimer {
     GpuTimer() { CUDA_CHECK(cudaEventCreate(&a)); CUDA_CHECK(cudaEventCreate(&b)); }
     ~GpuTimer() { cudaEventDestroy(a); cudaEventDestroy(b); }
     void start(cudaStream_t s) { CUDA_CHECK(cudaEventRecord(a, s)); }
-    float stopMs(cudaStream_t s) {
-        CUDA_CHECK(cudaEventRecord(b, s));
+    void mark(cudaStream_t s) { CUDA_CHECK(cudaEventRecord(b, s)); }   // end, without waiting
+    float stopMs(cudaStream_t s) { mark(s); return elapsedMs(); }
+    float elapsedMs() {
         CUDA_CHECK(cudaEventSynchronize(b));
         float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
         return ms;
     }
 };
 
+// ------------------------------------------------------- host memory knob -----
+enum class HostMem { Pageable, Pinned, Unified, UnifiedPrefetch };
+
+static bool parseHostMem(const std::string& v, HostMem& m) {
+    if (v == "pageable") m = HostMem::Pageable;
+    else if (v == "pinned") m = HostMem::Pinned;
+    else if (v == "unified") m = HostMem::Unified;
+    else if (v == "unified_prefetch") m = HostMem::UnifiedPrefetch;
+    else return false;
+    return true;
+}
+
+// The vertex buffer, and the route a frame takes to it.
+struct VertexUpload {
+    HostMem mode;
+    size_t bytes;
+    float3* dev = nullptr;          // read by the kernels
+    float3* staging = nullptr;      // pinned buffer (Pinned only)
+    const float3* src = nullptr;    // source of the copy (Pageable / Pinned)
+    int device = 0;
+
+    VertexUpload(HostMem m, int nV) : mode(m), bytes(sizeof(float3) * nV) {
+        CUDA_CHECK(cudaGetDevice(&device));
+        void* raw = nullptr;
+        if (isManaged()) CUDA_CHECK(cudaMallocManaged(&raw, bytes, cudaMemAttachGlobal));
+        else             CUDA_CHECK(cudaMalloc(&raw, bytes));
+        dev = static_cast<float3*>(raw);
+        if (mode == HostMem::Pinned) {
+            CUDA_CHECK(cudaHostAlloc(&raw, bytes, cudaHostAllocDefault));
+            staging = static_cast<float3*>(raw);
+        }
+    }
+    bool isManaged() const { return mode == HostMem::Unified || mode == HostMem::UnifiedPrefetch; }
+
+    // Host side (untimed, the stream must be idle): put the frame where the mode
+    // expects it. For managed memory this write moves the pages back to the host.
+    void prepare(const std::vector<float3>& frame) {
+        if (isManaged()) std::memcpy(dev, frame.data(), bytes);
+        else if (mode == HostMem::Pinned) { std::memcpy(staging, frame.data(), bytes); src = staging; }
+        else src = frame.data();
+    }
+    // Host-to-device step (timed).
+    void issue(cudaStream_t s) {
+        switch (mode) {
+            case HostMem::Pageable:
+            case HostMem::Pinned:
+                CUDA_CHECK(cudaMemcpyAsync(dev, src, bytes, cudaMemcpyHostToDevice, s));
+                break;
+            case HostMem::Unified:
+                break;              // the first kernel that touches a page migrates it
+            case HostMem::UnifiedPrefetch: {
+#if CUDART_VERSION >= 13000
+                cudaMemLocation loc;
+                loc.type = cudaMemLocationTypeDevice;
+                loc.id = device;
+                CUDA_CHECK(cudaMemPrefetchAsync(dev, bytes, loc, 0, s));
+#else
+                CUDA_CHECK(cudaMemPrefetchAsync(dev, bytes, device, s));
+#endif
+                break;
+            }
+        }
+    }
+    void destroy() { cudaFree(dev); if (staging) cudaFreeHost(staging); }
+};
+
 // ------------------------------------------------------------------ main -----
 int main(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr, "usage: %s \"frames/frame_%%04d.obj\" numFrames out.csv "
-                             "[--cam-res N] [--rnd-rays N] [--repeats R] [--first F] [--label NAME]\n", argv[0]);
+                             "[--cam-res N] [--rnd-rays N] [--repeats R] [--first F] [--label NAME] "
+                             "[--hostmem pageable|pinned|unified|unified_prefetch] "
+                             "[--launch separate|graph]\n", argv[0]);
         return 1;
     }
     std::string pattern = argv[1], csvPath = argv[3];
     int numFrames = std::atoi(argv[2]);
     int camRes = 1024, rndCount = 1 << 20, repeats = 5, first = 0;
-    std::string label;
+    std::string label, hostMemName = "pageable", launchName = "separate";
     for (int i = 4; i + 1 < argc; ++i) {
         std::string a = argv[i];
         if (a == "--cam-res") camRes = std::atoi(argv[++i]);
@@ -179,6 +253,17 @@ int main(int argc, char** argv) {
         else if (a == "--repeats") repeats = std::atoi(argv[++i]);
         else if (a == "--first") first = std::atoi(argv[++i]);
         else if (a == "--label") label = argv[++i];
+        else if (a == "--hostmem") hostMemName = argv[++i];
+        else if (a == "--launch") launchName = argv[++i];
+    }
+    HostMem hostMem = HostMem::Pageable;
+    if (!parseHostMem(hostMemName, hostMem)) {
+        std::fprintf(stderr, "unknown --hostmem '%s'\n", hostMemName.c_str());
+        return 1;
+    }
+    if (launchName != "separate" && launchName != "graph") {
+        std::fprintf(stderr, "unknown --launch '%s'\n", launchName.c_str());
+        return 1;
     }
 
     // ---- load all frames on the host (not timed) ----
@@ -208,10 +293,10 @@ int main(int argc, char** argv) {
 
     cudaStream_t s; CUDA_CHECK(cudaStreamCreate(&s));
 
-    float3* dVerts; int3* dTris; Ray *dCam, *dRnd; Hit *dHitsA, *dHitsB; unsigned int* dCounters;
+    VertexUpload upload(hostMem, nV);
+    float3* dVerts = upload.dev; int3* dTris; Ray *dCam, *dRnd; Hit *dHitsA, *dHitsB; unsigned int* dCounters;
     const int nCam = camRes * camRes;
     const int nMaxRays = std::max(nCam, rndCount);
-    CUDA_CHECK(cudaMalloc(&dVerts, sizeof(float3) * nV));
     CUDA_CHECK(cudaMalloc(&dTris, sizeof(int3) * nT));
     CUDA_CHECK(cudaMalloc(&dCam, sizeof(Ray) * nCam));
     CUDA_CHECK(cudaMalloc(&dRnd, sizeof(Ray) * rndCount));
@@ -237,12 +322,18 @@ int main(int argc, char** argv) {
     UserBVH bvhRebuild, bvhUpdate;
     bvhRebuild.init(nV, nT);
     bvhUpdate.init(nV, nT);
+    if (launchName == "graph") {
+        NvtxRange r("graph setup");
+        bvhRebuild.prepareGraphs(dVerts, dTris, s);
+        bvhUpdate.prepareGraphs(dVerts, dTris, s);
+    }
 
     FILE* csv = std::fopen(csvPath.c_str(), "w");
     std::fprintf(csv, "label,frame,strategy,update_ms,sah,cam_ms,cam_mrays_s,cam_visits,"
-                      "rnd_ms,rnd_mrays_s,rnd_visits,frame_ms,rnd_hits,mismatch_vs_rebuild\n");
+                      "rnd_ms,rnd_mrays_s,rnd_visits,frame_ms,rnd_hits,mismatch_vs_rebuild,"
+                      "upload_ms,build_wall_ms,block,layout,hostmem,launch,graph_setup_ms\n");
 
-    GpuTimer timer;
+    GpuTimer timer, uploadTimer;
     auto traceTimed = [&](UserBVH& bvh, const Ray* rays, Hit* hits, int n) {
         bvh.trace(rays, hits, n, dVerts, dTris, s);              // warm-up
         CUDA_CHECK(cudaGetLastError());
@@ -261,23 +352,28 @@ int main(int argc, char** argv) {
         char frameName[160];
         std::snprintf(frameName, sizeof frameName, "%s%sframe %d", label.c_str(), label.empty() ? "" : " ", f);
         NvtxRange frameRange(frameName);
-        // Upload this frame's positions (not timed: simulates the animation
-        // system having already produced them on the GPU).
-        CUDA_CHECK(cudaMemcpyAsync(dVerts, frames[f].data(), sizeof(float3) * nV, cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaStreamSynchronize(s));
-
-        struct Row { float upd, cam, rnd; double sah, camVis, rndVis; };
+        struct Row { float upd, cam, rnd, upload; double wall, sah, camVis, rndVis; };
         Row rows[2];
         UserBVH* bvhs[2] = {&bvhRebuild, &bvhUpdate};
         Hit* rndHits[2] = {dHitsA, dHitsB};
 
         for (int k = 0; k < 2; ++k) {
             UserBVH& bvh = *bvhs[k];
-            timer.start(s);
             NvtxRange strategyRange(k == 0 ? "rebuild" : "update");
+            // Each strategy uploads the frame itself, so with unified memory both
+            // pay for their own page migration. Not part of update_ms, except
+            // that plain `unified` faults inside the build/refit kernels.
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            { NvtxRange r("prepare host buffer (untimed)"); upload.prepare(frames[f]); }
+            const auto wallStart = std::chrono::steady_clock::now();
+            { NvtxRange r("upload"); uploadTimer.start(s); upload.issue(s); uploadTimer.mark(s); }
+            timer.start(s);
             if (k == 0 || f == 0) { NvtxRange r("build");  bvh.build(dVerts, dTris, nV, nT, s); }
             else                  { NvtxRange r("refit");  bvh.update(dVerts, dTris, nV, nT, s); }
             rows[k].upd = timer.stopMs(s);
+            rows[k].wall = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - wallStart).count();
+            rows[k].upload = uploadTimer.elapsedMs();
             CUDA_CHECK(cudaGetLastError());
 
             { NvtxRange r("trace camera rays"); rows[k].cam = traceTimed(bvh, dCam, rndHits[k], nCam); }  // hits overwritten below
@@ -298,12 +394,14 @@ int main(int argc, char** argv) {
         const char* names[2] = {"rebuild", "update"};
         for (int k = 0; k < 2; ++k) {
             const Row& r = rows[k];
-            std::fprintf(csv, "%s,%d,%s,%.4f,%.4f,%.4f,%.2f,%.2f,%.4f,%.2f,%.2f,%.4f,%u,%u\n",
+            std::fprintf(csv, "%s,%d,%s,%.4f,%.4f,%.4f,%.2f,%.2f,%.4f,%.2f,%.2f,%.4f,%u,%u,%.4f,%.4f,%d,%s,%s,%s,%.4f\n",
                          label.c_str(), f, names[k], r.upd, r.sah,
                          r.cam, nCam / (r.cam * 1e3), r.camVis,
                          r.rnd, rndCount / (r.rnd * 1e3), r.rndVis,
                          r.upd + r.cam + r.rnd,
-                         k == 0 ? counters[1] : 0u, k == 1 ? counters[0] : 0u);
+                         k == 0 ? counters[1] : 0u, k == 1 ? counters[0] : 0u,
+                         r.upload, r.wall, LBVH_BLOCK_SIZE, lbvh::layoutName(),
+                         hostMemName.c_str(), launchName.c_str(), bvhs[k]->graphSetupMs);
         }
         std::fprintf(stderr, "frame %3d | rebuild %8.3f ms, rnd %7.1f Mrays/s | update %8.3f ms, rnd %7.1f Mrays/s | mismatches %u\n",
                      f, rows[0].upd, rndCount / (rows[0].rnd * 1e3),
@@ -313,7 +411,7 @@ int main(int argc, char** argv) {
     std::fclose(csv);
 
     bvhRebuild.destroy(); bvhUpdate.destroy();
-    cudaFree(dVerts); cudaFree(dTris); cudaFree(dCam); cudaFree(dRnd);
+    upload.destroy(); cudaFree(dTris); cudaFree(dCam); cudaFree(dRnd);
     cudaFree(dHitsA); cudaFree(dHitsB); cudaFree(dCounters);
     cudaStreamDestroy(s);
     std::fprintf(stderr, "wrote %s\n", csvPath.c_str());
