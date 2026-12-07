@@ -54,7 +54,16 @@ if(CMAKE_CUDA_COMPILER)
   # and hierarchy kernels come from src/kernels.cu; the triangle-specific
   # kernels are in include/lbvh/tri_impl.h, wrapped by lbvh_user_bvh.cuh.
   set(LBVH_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE PATH "LBVH repository root")
-  set(LBVH_DEFS LBVH_BLOCK_SIZE=256 LBVH_LAYOUT_SOA=0 LBVH_STREAM_HINT_CG=0)
+  # Refit hand-off: OFF = global counters + fences, ON = shared-memory
+  # counters for block-local nodes (see include/lbvh/common.h).
+  option(LBVH_REFIT_SMEM "Use the smem refit hand-off" OFF)
+  if(LBVH_REFIT_SMEM)
+    set(LBVH_REFIT_SMEM_VALUE 1)
+  else()
+    set(LBVH_REFIT_SMEM_VALUE 0)
+  endif()
+  set(LBVH_DEFS LBVH_BLOCK_SIZE=256 LBVH_LAYOUT_SOA=0 LBVH_STREAM_HINT_CG=0
+                LBVH_REFIT_SMEM=${LBVH_REFIT_SMEM_VALUE})
 
   add_executable(bvh_cuda_bench bvh_cuda_bench.cu ${LBVH_ROOT}/src/kernels.cu)
   target_include_directories(bvh_cuda_bench PRIVATE ${LBVH_ROOT}/include)

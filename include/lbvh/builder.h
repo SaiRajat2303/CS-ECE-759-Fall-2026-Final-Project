@@ -108,6 +108,7 @@ class Builder {
   void* nodeStorage_ = nullptr;
   NodeView nodes_{};
   int* flags_ = nullptr;
+  uint8_t* local_ = nullptr;  // block-locality per internal node (LBVH_REFIT_SMEM only)
   void* reduceTemp_ = nullptr;
   size_t reduceTempBytes_ = 0;
   void* sortTemp_ = nullptr;

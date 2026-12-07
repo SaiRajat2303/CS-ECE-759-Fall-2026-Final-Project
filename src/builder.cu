@@ -146,6 +146,12 @@ Builder::Builder(int n, HostMem hostMem, LaunchMode launch, int copyThreads)
   deviceAlloc(nodeStorage_, nodeStorageBytes(numNodes));
   nodes_ = makeNodeView(nodeStorage_, numNodes);
   deviceAlloc(flags_, static_cast<size_t>(n_ - 1) * sizeof(int));
+#if LBVH_REFIT_SMEM
+  const size_t localBytes = static_cast<size_t>(n_ - 1);
+  deviceAlloc(local_, localBytes);
+#else
+  const size_t localBytes = 0;  // local_ stays null: the fence refit does not use it
+#endif
 
   // CUB needs scratch memory. Ask each algorithm how much (first call, with a
   // null pointer) and allocate it here, so no allocation happens in the build.
@@ -163,8 +169,8 @@ Builder::Builder(int n, HostMem hostMem, LaunchMode launch, int copyThreads)
   }
 
   deviceBytes_ = sizeof(AABB) + 4 * wordBytes + nodeStorageBytes(numNodes) +
-                 static_cast<size_t>(n_ - 1) * sizeof(int) + reduceTempBytes_ + sortTempBytes_ +
-                 pointBytes;
+                 static_cast<size_t>(n_ - 1) * sizeof(int) + localBytes + reduceTempBytes_ +
+                 sortTempBytes_ + pointBytes;
 
   if (launch_ == LaunchMode::Graph) captureGraph();
 }
@@ -194,6 +200,7 @@ Builder::~Builder() {
   }
   cudaFree(nodeStorage_);
   cudaFree(flags_);
+  cudaFree(local_);
   cudaFree(reduceTemp_);
   cudaFree(sortTemp_);
   for (auto& e : events_) cudaEventDestroy(e);
@@ -278,13 +285,14 @@ void Builder::issueKernels(bool recordEvents) {
   mark(4);
 
   // Stage 4: hierarchy. One thread per internal node.
-  hierarchyKernel<<<gridSize(n_ - 1, block), block, 0, stream_>>>(sortedKeys_, n_, nodes_, flags_);
+  hierarchyKernel<<<gridSize(n_ - 1, block), block, 0, stream_>>>(sortedKeys_, n_, nodes_, flags_,
+                                                                  local_);
   LBVH_CUDA_CHECK(cudaGetLastError());
   mark(5);
 
   // Stage 5: refit. One thread per leaf.
   refitKernel<<<gridSize(n_, block), block, 0, stream_>>>(devicePoints_, sortedPrims_, n_, nodes_,
-                                                          flags_);
+                                                          flags_, local_);
   LBVH_CUDA_CHECK(cudaGetLastError());
   mark(6);
 }

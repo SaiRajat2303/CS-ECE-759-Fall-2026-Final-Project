@@ -27,6 +27,7 @@
 #   sbatch test/run/bvh_bench.sh
 #   sbatch --export=ALL,MODES="explode",NUM_FRAMES=20 test/run/bvh_bench.sh
 #   sbatch --export=ALL,NCU=1,GPU_METRICS=1 test/run/bvh_bench.sh
+#   sbatch --export=ALL,MODES="explode",NUM_FRAMES=20,REFIT=smem test/run/bvh_bench.sh
 # Copy the reports to your workstation (scp/rsync) and open them in the same or
 # a newer version of Nsight Systems than the one recorded in run_info.txt.
 # =============================================================================
@@ -68,6 +69,7 @@ CUDA_ARCH="${CUDA_ARCH:-native}"                              # or e.g. 80 (A100
 NCU="${NCU:-0}"                                               # 1: add an Nsight Compute report per mode
 NCU_FRAMES="${NCU_FRAMES:-2}"                                 # frames replayed under ncu (slow)
 GPU_METRICS="${GPU_METRICS:-0}"                               # 1: GPU metrics sampling in nsys
+REFIT="${REFIT:-fence}"                                       # refit hand-off: fence | smem
 if (( NCU_FRAMES > NUM_FRAMES )); then NCU_FRAMES="$NUM_FRAMES"; fi
 
 # Kernels profiled by ncu: the LBVH build/refit/trace kernels. Left out: the
@@ -77,6 +79,7 @@ NCU_KERNELS='regex:traceKernel|refitTriKernel|triBoundsKernel|mortonKernel|hiera
 JOB_ID="${SLURM_JOB_ID:-local}"
 RESULTS="$SRC_DIR/results/$JOB_ID"
 BUILD_DIR="$SRC_DIR/build-gpu"
+if [[ "$REFIT" == smem ]]; then BUILD_DIR="$SRC_DIR/build-gpu-smem"; fi   # jobs may run at once
 SCRATCH="${TMPDIR:-/tmp}/bvh-$JOB_ID"                         # node-local scratch for frames
 mkdir -p "$RESULTS" "$SCRATCH"
 trap 'rm -rf "$SCRATCH"' EXIT
@@ -102,6 +105,7 @@ fi
 [[ -f "$SRC_DIR/CMakeLists.txt" ]] || { echo "ERROR: $SRC_DIR/CMakeLists.txt not found; submit from the repository root"; exit 1; }
 [[ -d "$SRC_DIR/_deps/tinyobjloader" && -d "$SRC_DIR/_deps/happly" ]] \
     || { echo "ERROR: $SRC_DIR/_deps is missing; run test/3D_dragon/prefetch.sh manually on the login node first"; exit 1; }
+case "$REFIT" in fence|smem) ;; *) echo "ERROR: unknown REFIT '$REFIT' (fence|smem)"; exit 1 ;; esac
 for m in $MODES; do
     case "$m" in rigid|twist|wave|explode) ;; *) echo "ERROR: unknown mode '$m' (rigid|twist|wave|explode)"; exit 1 ;; esac
 done
@@ -119,6 +123,7 @@ fi
     echo "mesh:    $MESH"
     echo "run:     modes=[$MODES] frames=$NUM_FRAMES amount=$AMOUNT cam=${CAM_RES}x${CAM_RES} rnd=$RND_RAYS repeats=$REPEATS"
     echo "extras:  ncu=$NCU (frames=$NCU_FRAMES) gpu_metrics=$GPU_METRICS"
+    echo "refit:   $REFIT"
     echo "nsys:    $(nsys --version)"
     if [[ "$NCU" == 1 ]]; then echo "ncu:     $(ncu --version | tail -1)"; fi
     echo "nvcc:    $(nvcc --version | tail -1)"
@@ -128,7 +133,8 @@ fi
 # ----------------------------- Build ----------------------------------------
 log "Building in $BUILD_DIR"
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" > "$RESULTS/build.log" 2>&1 \
+      -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
+      -DLBVH_REFIT_SMEM="$([[ "$REFIT" == smem ]] && echo ON || echo OFF)" > "$RESULTS/build.log" 2>&1 \
     || { echo "ERROR: cmake configure failed, see $RESULTS/build.log"; tail -20 "$RESULTS/build.log"; exit 1; }
 cmake --build "$BUILD_DIR" -j "${SLURM_CPUS_PER_TASK:-8}" >> "$RESULTS/build.log" 2>&1 \
     || { echo "ERROR: build failed, see $RESULTS/build.log"; tail -20 "$RESULTS/build.log"; exit 1; }

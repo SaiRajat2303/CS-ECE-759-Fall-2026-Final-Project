@@ -51,7 +51,7 @@ struct Options {
 
 void usage() {
   std::printf(
-      "lbvh benchmark driver (block=%d layout=%s stream_hint=%s reg_cap=%d)\n"
+      "lbvh benchmark driver (block=%d layout=%s stream_hint=%s reg_cap=%d refit_sync=%s)\n"
       "  --n N                 number of points (default 1000000)\n"
       "  --dist NAME           uniform | gaussian | clusters | surface | duplicates\n"
       "  --seed S              seed for the generator\n"
@@ -71,7 +71,7 @@ void usage() {
       "  --shuffle             run the configurations in random order\n"
       "  --csv FILE            append results to FILE (default: print to stdout)\n"
       "  --info                print GPU properties and exit\n",
-      LBVH_BLOCK_SIZE, layoutName(), streamHintName(), LBVH_REG_CAP);
+      LBVH_BLOCK_SIZE, layoutName(), streamHintName(), LBVH_REG_CAP, refitSyncName());
 }
 
 std::vector<std::string> splitList(const std::string& s) {
@@ -149,7 +149,7 @@ const char* kCsvHeader =
     "host,gpu,block_size,layout,stream_hint,reg_cap,host_mem,launch,input,n,seed,"
     "config_order,rep,total_ms,set_points_ms,transfer_ms,bounds_ms,morton_ms,sort_ms,hierarchy_ms,refit_ms,"
     "graph_setup_ms,graph_nodes,verified,query_ms,query_count,query_hits,"
-    "extent_x,extent_y,extent_z,dup_frac,cell_frac,max_cell_frac,device_mb,copy_threads\n";
+    "extent_x,extent_y,extent_z,dup_frac,cell_frac,max_cell_frac,device_mb,copy_threads,refit_sync\n";
 
 }  // namespace
 
@@ -174,8 +174,8 @@ int main(int argc, char** argv) {
                 p.maxThreadsPerMultiProcessor, p.regsPerMultiprocessor);
     std::printf("registers per thread before registers limit occupancy: %d\n",
                 p.regsPerMultiprocessor / p.maxThreadsPerMultiProcessor);
-    std::printf("this binary: block=%d layout=%s stream_hint=%s reg_cap=%d\n", LBVH_BLOCK_SIZE,
-                layoutName(), streamHintName(), LBVH_REG_CAP);
+    std::printf("this binary: block=%d layout=%s stream_hint=%s reg_cap=%d refit_sync=%s\n",
+                LBVH_BLOCK_SIZE, layoutName(), streamHintName(), LBVH_REG_CAP, refitSyncName());
     return 0;
   }
 
@@ -342,7 +342,7 @@ int main(int argc, char** argv) {
                    "%s,%s,%d,%s,%s,%d,%s,%s,%s,%d,%llu,%zu,%d,"
                    "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
                    "%.6f,%zu,%d,%.6f,%zu,%lld,"
-                   "%.6g,%.6g,%.6g,%.6f,%.6f,%.6f,%.2f,%d\n",
+                   "%.6g,%.6g,%.6g,%.6f,%.6f,%.6f,%.2f,%d,%s\n",
                    host, prop.name, LBVH_BLOCK_SIZE, layoutName(), streamHintName(), LBVH_REG_CAP,
                    hostMemName(cfg.hostMem), launchModeName(cfg.launch), inputName.c_str(), n,
                    static_cast<unsigned long long>(opt.seed), order, r,
@@ -356,7 +356,8 @@ int main(int argc, char** argv) {
                    haveReference ? features.duplicateFraction : -1.0,
                    haveReference ? features.occupiedCellFraction : -1.0,
                    haveReference ? features.maxCellFraction : -1.0,
-                   builder.deviceBytes() / (1024.0 * 1024.0), builder.copyThreads());
+                   builder.deviceBytes() / (1024.0 * 1024.0), builder.copyThreads(),
+                   refitSyncName());
     }
     std::fflush(out);
   }

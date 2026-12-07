@@ -53,6 +53,7 @@ inline int availableCpus() {
 // copies the first slice). `threads` should come from copyThreadsFor(), which
 // guarantees every slice is non-empty.
 inline void parallelCopy(void* dst, const void* src, size_t bytes, int threads) {
+  if (bytes == 0) return;  // memcpy with a null pointer is undefined even for 0 bytes
   if (threads <= 1) {
     std::memcpy(dst, src, bytes);
     return;

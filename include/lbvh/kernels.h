@@ -16,11 +16,15 @@ __global__ void mortonKernel(const Vec3* points, const AABB* sceneBox, uint32_t*
                              uint32_t* vals, int n);
 
 // Stage 4. n-1 threads: links of internal node i, from the sorted keys.
-__global__ void hierarchyKernel(const uint32_t* sortedKeys, int n, NodeView nodes, int* flags);
+// local (n-1 bytes): block-locality of each node, written with
+// LBVH_REFIT_SMEM=1 for the refit stage; may be null otherwise.
+__global__ void hierarchyKernel(const uint32_t* sortedKeys, int n, NodeView nodes, int* flags,
+                                uint8_t* local);
 
-// Stage 5. n threads: write leaf i, then merge boxes up towards the root.
+// Stage 5. n threads in blocks of exactly LBVH_BLOCK_SIZE: write leaf i, then
+// merge boxes up towards the root. local: as written by hierarchyKernel.
 __global__ void refitKernel(const Vec3* points, const uint32_t* sortedPrims, int n, NodeView nodes,
-                            int* flags);
+                            int* flags, const uint8_t* local);
 
 // Fixed query kernel (not tuned). numQueries threads: number of points
 // within the radius of query i.

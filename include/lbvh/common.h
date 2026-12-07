@@ -46,10 +46,22 @@
 #define LBVH_REG_CAP 0
 #endif
 
+// Refit hand-off synchronization:
+//   0 = "fence": every internal node uses a global counter, with a
+//       __threadfence() before the atomicAdd (release) and after it (acquire).
+//   1 = "smem": a node whose leaf range lies inside one thread block uses a
+//       block-scope acq_rel atomic on a shared-memory counter; every other node
+//       uses a device-scope acq_rel atomic on its global counter. Needs the
+//       per-node locality bytes written by the hierarchy stage.
+#ifndef LBVH_REFIT_SMEM
+#define LBVH_REFIT_SMEM 0
+#endif
+
 namespace lbvh {
 
 inline const char* layoutName() { return LBVH_LAYOUT_SOA ? "soa" : "aos"; }
 inline const char* streamHintName() { return LBVH_STREAM_HINT_CG ? "cg" : "default"; }
+inline const char* refitSyncName() { return LBVH_REFIT_SMEM ? "smem" : "fence"; }
 
 // ---------------------------------------------------------------------------
 // Basic types

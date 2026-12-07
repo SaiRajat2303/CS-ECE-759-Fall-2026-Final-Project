@@ -60,14 +60,15 @@ LBVH_HD LBVH_INLINE void triBoundsBody(int i, const Vec3* verts, const Tri* tris
 // Same hand-off protocol as refitBody: the second thread to reach an internal
 // node merges both children and continues. flags[0..n-2] must be zero on
 // entry (hierarchyBody resets them; an update without a rebuild must clear
-// them itself).
+// them itself). With LBVH_REFIT_SMEM, sync.blockFlags must be zero too (the
+// kernel clears its shared-memory counters at the start).
 //
 // The topology (parent/left/right/prim) is not changed, so this body is also
 // the whole "update" step for an animated mesh: recompute the triangle boxes
 // for the new vertex positions, clear the flags, refit.
 LBVH_HD LBVH_INLINE void refitTriBody(int i, int n, const AABB* triBoxes,
                                       const uint32_t* sortedPrims, const NodeView& nodes,
-                                      int* flags) {
+                                      int* flags, const RefitSync& sync = RefitSync{}) {
   const int primIndex = static_cast<int>(loadStream(sortedPrims + i));
   AABB box = triBoxes[primIndex];
 
@@ -78,9 +79,7 @@ LBVH_HD LBVH_INLINE void refitTriBody(int i, int n, const AABB* triBoxes,
 
   int parent = node::parent(nodes, cur);
   while (parent >= 0) {
-    publishStores();
-    if (atomicFetchInc(&flags[parent]) == 0) return;
-    acquireStores();  // order the sibling-box loads after the atomic
+    if (!refitArrive(parent, flags, sync)) return;  // first to arrive: stop
 
     const int l = node::left(nodes, parent);
     const int r = node::right(nodes, parent);

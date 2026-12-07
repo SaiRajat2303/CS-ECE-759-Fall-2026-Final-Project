@@ -12,6 +12,8 @@
 //   4. hierarchy                       lbvh::hierarchyKernel  (kernels.cu)
 //   5. refit with triangle boxes       refitTriKernel         (tri_impl.h)
 // update() keeps the topology and only redoes stages 0 and 5 (refit).
+// With LBVH_REFIT_SMEM=1 the hierarchy stage also records which nodes are
+// block-local; the topology does not change in update(), so neither do they.
 #pragma once
 
 #include <cub/cub.cuh>
@@ -55,9 +57,21 @@ triBoundsKernel(const Vec3* verts, const Tri* tris, AABB* boxes, Vec3* centroids
 }
 
 __global__ void __launch_bounds__(LBVH_BLOCK_SIZE)
-refitTriKernel(const AABB* triBoxes, const uint32_t* sortedPrims, int n, NodeView nodes, int* flags) {
+refitTriKernel(const AABB* triBoxes, const uint32_t* sortedPrims, int n, NodeView nodes, int* flags,
+               const uint8_t* local) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) lbvh::refitTriBody(i, n, triBoxes, sortedPrims, nodes, flags);
+#if LBVH_REFIT_SMEM
+  // Same set-up as lbvh::refitKernel (src/kernels.cu): launch with exactly
+  // LBVH_BLOCK_SIZE threads per block; every thread reaches the barrier.
+  __shared__ int blockFlags[LBVH_BLOCK_SIZE];
+  for (int k = threadIdx.x; k < LBVH_BLOCK_SIZE; k += blockDim.x) blockFlags[k] = 0;
+  __syncthreads();
+  const lbvh::RefitSync sync{local, blockFlags, static_cast<int>(blockIdx.x) * LBVH_BLOCK_SIZE};
+#else
+  (void)local;
+  const lbvh::RefitSync sync{};
+#endif
+  if (i < n) lbvh::refitTriBody(i, n, triBoxes, sortedPrims, nodes, flags, sync);
 }
 
 __device__ inline lbvh::RayQuery toQuery(const Ray& r) {
@@ -99,6 +113,7 @@ struct UserBVH {
   void* dNodeStorage = nullptr;
   lbvh::NodeView nodes{};
   int* dFlags = nullptr;
+  uint8_t* dLocal = nullptr;  // block-locality per internal node (LBVH_REFIT_SMEM only)
   void* dReduceTemp = nullptr;
   size_t reduceTempBytes = 0;
   void* dSortTemp = nullptr;
@@ -130,6 +145,9 @@ struct UserBVH {
     CUDA_CHECK(cudaMalloc(&dNodeStorage, lbvh::nodeStorageBytes(nn)));
     nodes = lbvh::makeNodeView(dNodeStorage, nn);
     CUDA_CHECK(cudaMalloc(&dFlags, sizeof(int) * (n > 1 ? n - 1 : 1)));
+#if LBVH_REFIT_SMEM
+    CUDA_CHECK(cudaMalloc(&dLocal, n > 1 ? n - 1 : 1));
+#endif
     CUDA_CHECK(cudaMalloc(&dSah, sizeof(double)));
     CUDA_CHECK(cudaMalloc(&dVisits, sizeof(unsigned long long)));
 
@@ -172,7 +190,7 @@ struct UserBVH {
     dSortedPrims = vals.Current();
     if (n > 1) {
       lbvh::hierarchyKernel<<<tribvh::gridFor(n - 1, block), block, 0, s>>>(keys.Current(), n,
-                                                                              nodes, dFlags);
+                                                                              nodes, dFlags, dLocal);
     } else {
       // A single triangle: the root is the only leaf and has no parent.
       const int noParent = -1;
@@ -181,7 +199,7 @@ struct UserBVH {
       CUDA_CHECK(cudaStreamSynchronize(s));  // noParent lives on this stack frame
     }
     tribvh::refitTriKernel<<<tribvh::gridFor(n, block), block, 0, s>>>(dTriBoxes, dSortedPrims, n,
-                                                                        nodes, dFlags);
+                                                                        nodes, dFlags, dLocal);
     CUDA_CHECK(cudaGetLastError());
     built = true;
   }
@@ -196,7 +214,7 @@ struct UserBVH {
         dTriBoxes, dCentroids, n);
     if (n > 1) CUDA_CHECK(cudaMemsetAsync(dFlags, 0, sizeof(int) * (n - 1), s));
     tribvh::refitTriKernel<<<tribvh::gridFor(n, block), block, 0, s>>>(dTriBoxes, dSortedPrims, n,
-                                                                        nodes, dFlags);
+                                                                        nodes, dFlags, dLocal);
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -250,7 +268,7 @@ struct UserBVH {
   void destroy() {
     cudaFree(dTriBoxes); cudaFree(dCentroids); cudaFree(dSceneBox);
     for (int k = 0; k < 2; ++k) { cudaFree(dKeys[k]); cudaFree(dVals[k]); }
-    cudaFree(dNodeStorage); cudaFree(dFlags);
+    cudaFree(dNodeStorage); cudaFree(dFlags); cudaFree(dLocal);
     cudaFree(dReduceTemp); cudaFree(dSortTemp); cudaFree(dSahTemp);
     cudaFree(dSah); cudaFree(dVisits);
     *this = UserBVH{};

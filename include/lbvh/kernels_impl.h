@@ -8,6 +8,8 @@
 // Octrees, and k-d Trees", HPG 2012 (and "Thinking Parallel, Part III").
 #pragma once
 
+#include <cassert>
+
 #include "lbvh/common.h"
 #include "lbvh/nodes.h"
 
@@ -61,6 +63,38 @@ LBVH_HD LBVH_INLINE void acquireStores() {
 #endif
 }
 
+// Atomic post-increments with acquire-release ordering, used by the "smem"
+// refit (LBVH_REFIT_SMEM=1) in place of the explicit fences:
+//   fetchIncAcqRelShared  block scope (threads of this block); p must point
+//                         into shared memory
+//   fetchIncAcqRelGlobal  device scope (any thread on the GPU); p must point
+//                         into global memory
+// Written in PTX so the state space is explicit (atom.shared / atom.global).
+// cuda::atomic_ref would emit generic-address atomics here, because the
+// compiler cannot see through RefitSync that the counter is in shared memory.
+// On the host both are an acq_rel fetch-add.
+LBVH_HD LBVH_INLINE int fetchIncAcqRelShared(int* p) {
+#if defined(__CUDA_ARCH__)
+  int old;
+  const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(p));
+  asm volatile("atom.acq_rel.cta.shared.add.s32 %0, [%1], 1;" : "=r"(old) : "r"(addr) : "memory");
+  return old;
+#else
+  return __atomic_fetch_add(p, 1, __ATOMIC_ACQ_REL);
+#endif
+}
+
+LBVH_HD LBVH_INLINE int fetchIncAcqRelGlobal(int* p) {
+#if defined(__CUDA_ARCH__)
+  int old;
+  const size_t addr = __cvta_generic_to_global(p);
+  asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;" : "=r"(old) : "l"(addr) : "memory");
+  return old;
+#else
+  return __atomic_fetch_add(p, 1, __ATOMIC_ACQ_REL);
+#endif
+}
+
 LBVH_HD LBVH_INLINE int leafIndex(int n, int k) { return n - 1 + k; }
 
 // ---------------------------------------------------------------------------
@@ -96,9 +130,11 @@ LBVH_HD LBVH_INLINE int delta(const uint32_t* keys, int n, int i, uint32_t ki, i
 //   1. find the range of keys the node covers (node i sits at one end of it),
 //   2. find where that range splits into two children,
 //   3. write the child links, the children's parent links, and reset the
-//      node's visit counter for the refit stage.
+//      node's visit counter for the refit stage,
+//   4. with LBVH_REFIT_SMEM, record whether the node is block-local: its leaf
+//      range lies inside one refit thread block (local may be null otherwise).
 LBVH_HD LBVH_INLINE void hierarchyBody(int i, const uint32_t* keys, int n, const NodeView& nodes,
-                                       int* flags) {
+                                       int* flags, uint8_t* local) {
   const uint32_t ki = keys[i];
 
   // Direction of the range: towards the neighbour that shares more bits.
@@ -144,6 +180,57 @@ LBVH_HD LBVH_INLINE void hierarchyBody(int i, const uint32_t* keys, int n, const
   node::setParent(nodes, rightChild, i);
   if (i == 0) node::setParent(nodes, 0, -1);  // the root has no parent
   flags[i] = 0;
+#if LBVH_REFIT_SMEM
+  local[i] = (first / LBVH_BLOCK_SIZE) == (last / LBVH_BLOCK_SIZE);
+#else
+  (void)local;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Refit hand-off (shared by refitBody and refitTriBody)
+// ---------------------------------------------------------------------------
+// Everything the "smem" hand-off needs besides the global counters. Unused
+// (all null / 0) with LBVH_REFIT_SMEM=0.
+struct RefitSync {
+  const uint8_t* local = nullptr;  // per internal node, from hierarchyBody
+  int* blockFlags = nullptr;       // this block's counters (shared memory on the GPU)
+  int blockBase = 0;               // index of the first leaf of this thread's block
+};
+
+// A climbing thread arrives at internal node `parent`, having just stored the
+// box of one of its children. Returns true for the second thread to arrive:
+// the other child is then complete, its box is visible to this thread, and
+// this thread continues upwards. The first thread to arrive returns false and
+// stops.
+//
+// fence: release fence, relaxed global atomic, acquire fence.
+// smem:  one acq_rel atomic. A block-local node's two arrivals both come from
+//        this block (every arriving thread started at a leaf in the node's
+//        range), so a block-scope atomic on a shared-memory counter suffices.
+//        Node `parent` is always one end of its own range, so for a node of
+//        block b it lies in [b*BLOCK, (b+1)*BLOCK) and parent - blockBase is a
+//        unique slot in [0, BLOCK). Other nodes use their global counter at
+//        device scope. The box a second arrival reads at a cross-block node
+//        was stored by the first arrival itself, so that thread's
+//        device-scope release covers it.
+LBVH_HD LBVH_INLINE bool refitArrive(int parent, int* flags, const RefitSync& sync) {
+#if LBVH_REFIT_SMEM
+  if (sync.local[parent]) {
+    const int slot = parent - sync.blockBase;
+#if !defined(__CUDA_ARCH__)
+    assert(slot >= 0 && slot < LBVH_BLOCK_SIZE);
+#endif
+    return fetchIncAcqRelShared(&sync.blockFlags[slot]) != 0;
+  }
+  return fetchIncAcqRelGlobal(&flags[parent]) != 0;
+#else
+  (void)sync;
+  publishStores();
+  if (atomicFetchInc(&flags[parent]) == 0) return false;
+  acquireStores();
+  return true;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -155,7 +242,8 @@ LBVH_HD LBVH_INLINE void hierarchyBody(int i, const uint32_t* keys, int n, const
 // moves up. Every internal node is therefore processed exactly once, after
 // both of its children are complete.
 LBVH_HD LBVH_INLINE void refitBody(int i, int n, const Vec3* points, const uint32_t* sortedPrims,
-                                   const NodeView& nodes, int* flags) {
+                                   const NodeView& nodes, int* flags,
+                                   const RefitSync& sync = RefitSync{}) {
   const int primIndex = static_cast<int>(loadStream(sortedPrims + i));
   const Vec3 p = loadStream(points + primIndex);
 
@@ -167,15 +255,12 @@ LBVH_HD LBVH_INLINE void refitBody(int i, int n, const Vec3* points, const uint3
 
   int parent = node::parent(nodes, cur);
   while (parent >= 0) {
-    // The box of `cur` must be visible to other threads before we announce
-    // our arrival, because the sibling's thread may read it right after.
-    publishStores();
-    if (atomicFetchInc(&flags[parent]) == 0) return;  // first to arrive: stop
+    // Announce our arrival; the box of `cur` is published with it. The first
+    // thread to arrive stops (refitArrive explains the ordering).
+    if (!refitArrive(parent, flags, sync)) return;
 
-    // Second to arrive: the sibling subtree is complete and its box has been
-    // published. Acquire before reading it, then read it from L2 (not L1),
-    // merge, and store the parent's box.
-    acquireStores();
+    // Second to arrive: the sibling subtree is complete and its box is
+    // visible. Read it from L2 (not L1), merge, and store the parent's box.
     const int l = node::left(nodes, parent);
     const int r = node::right(nodes, parent);
     const int sibling = (l == cur) ? r : l;

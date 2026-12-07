@@ -18,6 +18,7 @@ The driver times each configuration and writes a CSV for the learned cost model.
 | --- | --- | --- |
 | Block size | 128, 256, 512, 1024 | `make BLOCK=512` |
 | Node layout | `aos`, `soa` | `make LAYOUT=soa` |
+| Refit hand-off | `fence`, `smem` | `make REFIT=smem` (shared-memory counters for block-local nodes) |
 | Host memory | `pageable`, `pinned`, `unified`, `unified_prefetch` | `--hostmem` at run time |
 | Launch mode | `separate`, `graph` | `--launch` at run time |
 | Host copy threads | 1 (default), any count, `auto` | `--copy-threads` at run time (see `enhancements.md`) |

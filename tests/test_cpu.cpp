@@ -69,28 +69,64 @@ void emulateBuild(const std::vector<Vec3>& pts, uint64_t seed, int numThreads, H
   nodeStorage.assign(nodeStorageBytes(numNodes), static_cast<char>(0xCD));
   const NodeView view = makeNodeView(nodeStorage.data(), numNodes);
   std::vector<int> flags(n - 1, 0x5A5A5A5A);
+  std::vector<uint8_t> local(n - 1, 0xEE);  // written by hierarchyBody with LBVH_REFIT_SMEM
 
   // Stage 4: hierarchy.
-  for (int i : shuffledRange(n - 1, rng)) hierarchyBody(i, out.keys.data(), n, view, flags.data());
+  for (int i : shuffledRange(n - 1, rng))
+    hierarchyBody(i, out.keys.data(), n, view, flags.data(), local.data());
 
-  // Stage 5: refit.
+  // Stage 5: refit. With LBVH_REFIT_SMEM every emulated thread block gets its
+  // own zeroed counter array, standing in for the kernel's shared memory; a
+  // block-local node reached by a thread of another block would index outside
+  // [0, BLOCK) and trip the assert in refitArrive.
+  constexpr int B = LBVH_BLOCK_SIZE;
+  const int numBlocks = (n + B - 1) / B;
+  std::vector<int> blockFlags(static_cast<size_t>(numBlocks) * B, 0);
+  auto refitLeaf = [&](int i) {
+    RefitSync sync;
+#if LBVH_REFIT_SMEM
+    const int b = i / B;
+    sync = RefitSync{local.data(), blockFlags.data() + static_cast<size_t>(b) * B, b * B};
+#endif
+    refitBody(i, n, pts.data(), out.prims.data(), view, flags.data(), sync);
+  };
   const std::vector<int> leafOrder = shuffledRange(n, rng);
   if (numThreads <= 1) {
-    for (int i : leafOrder) refitBody(i, n, pts.data(), out.prims.data(), view, flags.data());
+    for (int i : leafOrder) refitLeaf(i);
   } else {
     std::vector<std::thread> workers;
     for (int w = 0; w < numThreads; ++w) {
       workers.emplace_back([&, w] {
-        for (size_t k = w; k < leafOrder.size(); k += numThreads)
-          refitBody(leafOrder[k], n, pts.data(), out.prims.data(), view, flags.data());
+        for (size_t k = w; k < leafOrder.size(); k += numThreads) refitLeaf(leafOrder[k]);
       });
     }
     for (auto& t : workers) t.join();
   }
 
-  for (int f : flags) {
-    if (f != 2) {
-      std::printf("FAIL: an internal node was visited %d times instead of 2\n", f);
+  // Every internal node must have been reached exactly twice, on the counter
+  // its hand-off uses: the global one, or (smem, block-local nodes) the slot
+  // of its block. Block-local nodes must leave the global counter untouched.
+  for (int p = 0; p < n - 1; ++p) {
+    int visits = flags[p];
+#if LBVH_REFIT_SMEM
+    if (local[p] > 1) {
+      std::printf("FAIL: locality byte of node %d not written (%d)\n", p, local[p]);
+      ++failures;
+      break;
+    }
+    if (local[p]) {
+      if (flags[p] != 0) {
+        std::printf("FAIL: block-local node %d also used its global counter\n", p);
+        ++failures;
+        break;
+      }
+      // Node p lies in its own block b = p / B, at slot p - b*B of that
+      // block's array, which starts at b*B: the overall index is p itself.
+      visits = blockFlags[p];
+    }
+#endif
+    if (visits != 2) {
+      std::printf("FAIL: internal node %d was visited %d times instead of 2\n", p, visits);
       ++failures;
       break;
     }
@@ -199,6 +235,7 @@ int main() {
     }
   }
 
-  std::printf("layout=%s: %d cases, %d failures\n", layoutName(), cases, failures);
+  std::printf("layout=%s refit=%s block=%d: %d cases, %d failures\n", layoutName(),
+              refitSyncName(), LBVH_BLOCK_SIZE, cases, failures);
   return failures == 0 ? 0 : 1;
 }
