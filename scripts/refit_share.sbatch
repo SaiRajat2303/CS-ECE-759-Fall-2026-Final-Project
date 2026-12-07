@@ -23,11 +23,12 @@ set -euo pipefail
 
 cd "${SLURM_SUBMIT_DIR:-$PWD}"
 
-# Toolchain, as in README.md: a recent g++ and Python from modules, nvcc from
-# cuda-toolchain/ (scripts/setup_cuda_toolchain.sh) or else the cuda module.
+# Toolchain: a recent g++ and Python from modules (README.md); nvcc from
+# cuda-toolchain/ (scripts/setup_cuda_toolchain.sh) if it was installed, else
+# from Euler's nvidia/cuda module (which also provides nsys).
 module load conda/miniforge gcc/13.2.0 2>/dev/null || true
 if [ -f cuda-toolchain/env.sh ]; then source cuda-toolchain/env.sh; fi
-command -v nvcc >/dev/null || module load cuda 2>/dev/null || true
+command -v nvcc >/dev/null || module load nvidia/cuda 2>/dev/null || module load cuda 2>/dev/null || true
 for tool in nvcc g++ python3; do
   command -v "$tool" >/dev/null || { echo "missing $tool (see README.md, Build)"; exit 1; }
 done
@@ -64,7 +65,8 @@ done
 python3 scripts/stage_share.py "$OUT/acquire.csv" "$OUT/noacquire.csv" | tee "$OUT/summary.txt"
 
 # Refit share in the dragon update path, from the profile already in the repo.
-if module load cuda 2>/dev/null && command -v nsys >/dev/null; then
+command -v nsys >/dev/null || module load nvidia/cuda 2>/dev/null || true
+if command -v nsys >/dev/null; then
   nsys stats --report cuda_gpu_kern_sum results/explode_60/bvh_explode.nsys-rep \
     | tee "$OUT/dragon_kernels.txt"
 else
