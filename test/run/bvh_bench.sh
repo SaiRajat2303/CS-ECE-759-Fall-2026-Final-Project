@@ -40,7 +40,7 @@
 #SBATCH --gres=gpu:1                 # e.g. gpu:a100:1 to request a GPU type
 #SBATCH --cpus-per-task=8            # used to compile in parallel
 #SBATCH --mem=32G
-#SBATCH --time=01:30:00              # ~45 min is enough without NCU=1
+#SBATCH --time=00:45:00              # instruction partition maximum; enough without NCU=1
 #SBATCH --output=logs/%x-%j.out      # the logs/ dir must exist before sbatch
 #SBATCH --error=logs/%x-%j.out
 

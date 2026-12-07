@@ -9,7 +9,7 @@
 // and the source points and the builder's buffer are both first written by
 // the main thread. The copy threads inherit the process's CPU affinity, so
 // when the job is bound to the GPU's socket (Slurm --gres-flags=enforce-binding)
-// every slice is copied with local reads and local writes. See enhancements.md.
+// every slice is copied with local reads and local writes. See parallel-copy.md.
 //
 // Host-only code: no CUDA, so the CPU tests can exercise it.
 #pragma once
