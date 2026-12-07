@@ -35,9 +35,28 @@ LBVH_HD LBVH_INLINE int atomicFetchInc(int* p) {
 #endif
 }
 
-// Make this thread's earlier stores visible to all other threads.
+// Make this thread's earlier stores visible to all other threads (release
+// side of the refit hand-off: box store -> fence -> counter atomic).
 LBVH_HD LBVH_INLINE void publishStores() {
 #if defined(__CUDA_ARCH__)
+  __threadfence();
+#endif
+}
+
+// Make the stores another thread published before its counter atomic visible
+// to this thread's later loads (acquire side: counter atomic -> fence -> load
+// of the sibling's box). atomicAdd is relaxed, so without this fence the CUDA
+// memory model does not order the sibling-box loads after the atomic; __ldcg
+// only avoids a stale L1 line. On the host the seq_cst fetch-add in
+// atomicFetchInc already acquires, so nothing is needed there.
+//
+// LBVH_REFIT_ACQUIRE=0 removes the fence again. Measurement only (to see what
+// the fix costs, scripts/refit_share.sbatch); never use it for real results.
+#ifndef LBVH_REFIT_ACQUIRE
+#define LBVH_REFIT_ACQUIRE 1
+#endif
+LBVH_HD LBVH_INLINE void acquireStores() {
+#if defined(__CUDA_ARCH__) && LBVH_REFIT_ACQUIRE
   __threadfence();
 #endif
 }
@@ -154,7 +173,9 @@ LBVH_HD LBVH_INLINE void refitBody(int i, int n, const Vec3* points, const uint3
     if (atomicFetchInc(&flags[parent]) == 0) return;  // first to arrive: stop
 
     // Second to arrive: the sibling subtree is complete and its box has been
-    // published. Read it from L2 (not L1), merge, and store the parent's box.
+    // published. Acquire before reading it, then read it from L2 (not L1),
+    // merge, and store the parent's box.
+    acquireStores();
     const int l = node::left(nodes, parent);
     const int r = node::right(nodes, parent);
     const int sibling = (l == cur) ? r : l;

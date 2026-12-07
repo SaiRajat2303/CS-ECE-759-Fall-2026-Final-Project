@@ -80,6 +80,7 @@ LBVH_HD LBVH_INLINE void refitTriBody(int i, int n, const AABB* triBoxes,
   while (parent >= 0) {
     publishStores();
     if (atomicFetchInc(&flags[parent]) == 0) return;
+    acquireStores();  // order the sibling-box loads after the atomic
 
     const int l = node::left(nodes, parent);
     const int r = node::right(nodes, parent);
