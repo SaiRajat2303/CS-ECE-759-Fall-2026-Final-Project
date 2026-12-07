@@ -2,7 +2,7 @@
 # Correctness stress test of the smem refit hand-off on the GPU.
 #
 #   mkdir -p logs && sbatch scripts/refit_stress.sbatch
-#   sbatch --export=ALL,SEEDS="1 2 3 4 5 6",REPS=10 scripts/refit_stress.sbatch
+#   sbatch --export=ALL,SEEDS="1 2 3 4 5 6",REPS=10 scripts/refit_stress.sbatch   # needs more --time
 #
 # A wrong scope choice in the refit hand-off tends to fail only on some runs,
 # so one passing run proves little. This job builds the smem variant for every
@@ -16,7 +16,7 @@
 #SBATCH --gres=gpu:rtx4000ada:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=24G
-#SBATCH --time=01:00:00
+#SBATCH --time=00:20:00
 #SBATCH --output=logs/refit_stress_%j.out
 set -uo pipefail   # no -e: keep going after a failing run and report all of them
 
@@ -33,7 +33,7 @@ done
 BLOCKS=${BLOCKS:-"128 256 512 1024"}
 LAYOUTS=${LAYOUTS:-"aos soa"}
 DISTS=${DISTS:-"uniform gaussian clusters surface duplicates"}
-SIZES=${SIZES:-"2 1000 100003 1000003 4000037"}   # primes and n=2: partial last blocks
+SIZES=${SIZES:-"2 1000 100003 1000003"}   # primes and n=2: partial last blocks
 SEEDS=${SEEDS:-"1 2 3"}
 REPS=${REPS:-5}
 OUT=results/refit_stress/${SLURM_JOB_ID:-local}

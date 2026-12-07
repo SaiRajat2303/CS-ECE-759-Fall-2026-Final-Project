@@ -22,7 +22,7 @@
 #SBATCH --gres=gpu:rtx4000ada:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=24G
-#SBATCH --time=00:40:00
+#SBATCH --time=00:20:00
 #SBATCH --output=logs/refit_share_%j.out
 set -euo pipefail
 
