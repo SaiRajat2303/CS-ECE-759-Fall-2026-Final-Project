@@ -12,6 +12,7 @@
 
 #include "lbvh/export.h"
 #include "lbvh/kernels_impl.h"
+#include "lbvh/parallel_copy.h"
 #include "lbvh/pointgen.h"
 #include "lbvh/tree.h"
 
@@ -168,6 +169,33 @@ int main() {
         ++failures;
       }
       ++cases;
+    }
+  }
+
+  // Threaded host copy used by Builder::setPoints(): every byte copied, none
+  // written outside the destination, for sizes that do not divide evenly.
+  {
+    const size_t MB = size_t(1) << 20;
+    const size_t sizes[] = {0, 1, 4095, 4 * MB - 1, 4 * MB, 12 * MB + 123, 64 * MB + 7};
+    const int threadCounts[] = {1, 2, 3, 4, 7, 8, 16, 64};
+    for (size_t bytes : sizes) {
+      std::vector<unsigned char> src(bytes);
+      for (size_t i = 0; i < bytes; ++i) src[i] = static_cast<unsigned char>(i * 2654435761u >> 13);
+      for (int req : threadCounts) {
+        const int t = copyThreadsFor(bytes, req);
+        const bool countOk = t >= 1 && t <= req &&
+                             (t == 1 || bytes / static_cast<size_t>(t) >= kCopyMinBytesPerThread);
+        std::vector<unsigned char> dst(bytes + 2, 0xAB);  // guard byte after the end
+        parallelCopy(dst.data(), src.data(), bytes, t);
+        const bool dataOk = std::equal(src.begin(), src.end(), dst.begin()) &&
+                            dst[bytes] == 0xAB && dst[bytes + 1] == 0xAB;
+        if (!countOk || !dataOk) {
+          std::printf("FAIL parallelCopy: bytes=%zu requested=%d used=%d (%s)\n", bytes, req, t,
+                      countOk ? "data" : "thread count");
+          ++failures;
+        }
+        ++cases;
+      }
     }
   }
 

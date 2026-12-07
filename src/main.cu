@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "lbvh/builder.h"
+#include "lbvh/parallel_copy.h"
 #include "lbvh/pointgen.h"
 #include "lbvh/tree.h"
 
@@ -37,6 +38,7 @@ struct Options {
   std::vector<HostMem> hostMems{HostMem::Pageable, HostMem::Pinned, HostMem::Unified,
                                 HostMem::UnifiedPrefetch};
   std::vector<LaunchMode> launches{LaunchMode::Separate, LaunchMode::Graph};
+  std::vector<int> copyThreads{1};  // threads for the setPoints() host copy
   bool verify = false;
   bool verifyEvery = false;
   bool stages = false;
@@ -59,6 +61,8 @@ void usage() {
       "  --warmup-ms T         and keep warming up for at least T ms (default 200)\n"
       "  --hostmem LIST        all, or comma list of pageable,pinned,unified,unified_prefetch\n"
       "  --launch LIST         all, or comma list of separate,graph\n"
+      "  --copy-threads LIST   comma list of thread counts for the setPoints() host copy;\n"
+      "                        'auto' = CPUs this process may use (default 1)\n"
       "  --stages              per-stage times from CUDA events (separate launches only)\n"
       "  --verify              compare every configuration's tree with the CPU reference\n"
       "  --verify-every        like --verify, but check the tree after every timed build\n"
@@ -120,6 +124,13 @@ bool parseOptions(int argc, char** argv, Options& o) {
           o.launches.push_back(m);
         }
       }
+    } else if (a == "--copy-threads") {
+      o.copyThreads.clear();
+      for (const auto& part : splitList(value())) {
+        const int t = part == "auto" ? availableCpus() : std::atoi(part.c_str());
+        if (t < 1) return false;
+        o.copyThreads.push_back(t);
+      }
     } else if (a == "--stages") o.stages = true;
     else if (a == "--verify") o.verify = true;
     else if (a == "--verify-every") o.verify = o.verifyEvery = true;
@@ -130,14 +141,15 @@ bool parseOptions(int argc, char** argv, Options& o) {
     else if (a == "--csv") o.csvPath = value();
     else return false;
   }
-  return o.n >= 2 && o.reps >= 1 && o.warmup >= 0 && o.warmupMs >= 0 && !o.hostMems.empty() && !o.launches.empty();
+  return o.n >= 2 && o.reps >= 1 && o.warmup >= 0 && o.warmupMs >= 0 && !o.hostMems.empty() && !o.launches.empty() &&
+         !o.copyThreads.empty();
 }
 
 const char* kCsvHeader =
     "host,gpu,block_size,layout,stream_hint,reg_cap,host_mem,launch,input,n,seed,"
     "config_order,rep,total_ms,set_points_ms,transfer_ms,bounds_ms,morton_ms,sort_ms,hierarchy_ms,refit_ms,"
     "graph_setup_ms,graph_nodes,verified,query_ms,query_count,query_hits,"
-    "extent_x,extent_y,extent_z,dup_frac,cell_frac,max_cell_frac,device_mb\n";
+    "extent_x,extent_y,extent_z,dup_frac,cell_frac,max_cell_frac,device_mb,copy_threads\n";
 
 }  // namespace
 
@@ -229,10 +241,12 @@ int main(int argc, char** argv) {
   struct Config {
     HostMem hostMem;
     LaunchMode launch;
+    int copyThreads;
   };
   std::vector<Config> configs;
   for (HostMem m : opt.hostMems)
-    for (LaunchMode l : opt.launches) configs.push_back({m, l});
+    for (LaunchMode l : opt.launches)
+      for (int t : opt.copyThreads) configs.push_back({m, l, t});
   if (opt.shuffle) {
     Rng rng(opt.seed * 7919 + static_cast<uint64_t>(getpid()));
     for (size_t i = configs.size() - 1; i > 0; --i)
@@ -247,7 +261,7 @@ int main(int argc, char** argv) {
   int mismatches = 0;
   for (size_t order = 0; order < configs.size(); ++order) {
     const Config& cfg = configs[order];
-    Builder builder(n, cfg.hostMem, cfg.launch);
+    Builder builder(n, cfg.hostMem, cfg.launch, cfg.copyThreads);
 
     // Warm-up: at least `warmup` builds and at least `warmupMs` of work, so
     // the GPU clock has come back up after the idle time between
@@ -328,7 +342,7 @@ int main(int argc, char** argv) {
                    "%s,%s,%d,%s,%s,%d,%s,%s,%s,%d,%llu,%zu,%d,"
                    "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
                    "%.6f,%zu,%d,%.6f,%zu,%lld,"
-                   "%.6g,%.6g,%.6g,%.6f,%.6f,%.6f,%.2f\n",
+                   "%.6g,%.6g,%.6g,%.6f,%.6f,%.6f,%.2f,%d\n",
                    host, prop.name, LBVH_BLOCK_SIZE, layoutName(), streamHintName(), LBVH_REG_CAP,
                    hostMemName(cfg.hostMem), launchModeName(cfg.launch), inputName.c_str(), n,
                    static_cast<unsigned long long>(opt.seed), order, r,
@@ -342,7 +356,7 @@ int main(int argc, char** argv) {
                    haveReference ? features.duplicateFraction : -1.0,
                    haveReference ? features.occupiedCellFraction : -1.0,
                    haveReference ? features.maxCellFraction : -1.0,
-                   builder.deviceBytes() / (1024.0 * 1024.0));
+                   builder.deviceBytes() / (1024.0 * 1024.0), builder.copyThreads());
     }
     std::fflush(out);
   }

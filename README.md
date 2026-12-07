@@ -20,6 +20,7 @@ The driver times each configuration and writes a CSV for the learned cost model.
 | Node layout | `aos`, `soa` | `make LAYOUT=soa` |
 | Host memory | `pageable`, `pinned`, `unified`, `unified_prefetch` | `--hostmem` at run time |
 | Launch mode | `separate`, `graph` | `--launch` at run time |
+| Host copy threads | 1 (default), any count, `auto` | `--copy-threads` at run time (see `enhancements.md`) |
 
 ## Build
 
@@ -62,6 +63,7 @@ include/lbvh/builder.h       Builder: buffers, memory modes, launches, graph
 include/lbvh/tree.h          host tree, CPU reference, comparison, features
 include/lbvh/export.h        device layout -> host tree
 include/lbvh/pointgen.h      synthetic point clouds, .xyz loader
+include/lbvh/parallel_copy.h threaded host memcpy used by setPoints()
 src/kernels.cu               __global__ wrappers (register cap applies here only)
 src/builder.cu               pipeline, CUB calls, CUDA Graph, timing
 src/reference.cpp            independent top-down CPU builder and checks

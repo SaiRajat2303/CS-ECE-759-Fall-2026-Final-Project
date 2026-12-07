@@ -49,7 +49,9 @@ struct BuildTimes {
 
 class Builder {
  public:
-  Builder(int n, HostMem hostMem, LaunchMode launch);
+  // copyThreads: threads setPoints() may use for its host-side copy (see
+  // parallel_copy.h). 1 keeps the original single memcpy.
+  Builder(int n, HostMem hostMem, LaunchMode launch, int copyThreads = 1);
   ~Builder();
   Builder(const Builder&) = delete;
   Builder& operator=(const Builder&) = delete;
@@ -58,6 +60,7 @@ class Builder {
   // build(): it stands for "the application produced a new frame of points on
   // the CPU" and is not part of the timed build. For unified memory it also
   // brings the pages back to the host, so each build pays the migration again.
+  // Large inputs are copied by copyThreads() threads, each with its own slice.
   void setPoints(const Vec3* points);
 
   // Runs transfer + the five stages and waits for the GPU to finish.
@@ -75,6 +78,9 @@ class Builder {
   const uint32_t* sortedKeys() const { return sortedKeys_; }    // device memory
   const uint32_t* sortedPrims() const { return sortedPrims_; }  // device memory
   size_t deviceBytes() const { return deviceBytes_; }
+  // Threads setPoints() actually uses: the requested count, capped so each
+  // thread copies at least kCopyMinBytesPerThread.
+  int copyThreads() const { return copyThreads_; }
 
   // CUDA Graph details (0 in Separate mode).
   double graphSetupMs() const { return graphSetupMs_; }
@@ -88,6 +94,7 @@ class Builder {
   int n_;
   HostMem hostMem_;
   LaunchMode launch_;
+  int copyThreads_ = 1;
   int device_ = 0;
   cudaStream_t stream_ = nullptr;
 

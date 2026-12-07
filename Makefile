@@ -29,7 +29,8 @@ OBJ := build/$(TAG)
 BIN := bin/lbvh_$(TAG)
 
 DEFS := -DLBVH_BLOCK_SIZE=$(BLOCK) -DLBVH_LAYOUT_SOA=$(SOA) -DLBVH_STREAM_HINT_CG=$(CG) -DLBVH_REG_CAP=$(REGCAP)
-NVCCFLAGS := -O3 -std=c++17 -arch=$(ARCH) -Iinclude $(DEFS) $(EXTRA_NVCCFLAGS)
+# -Xcompiler -pthread: setPoints() copies with std::thread (parallel_copy.h).
+NVCCFLAGS := -O3 -std=c++17 -arch=$(ARCH) -Iinclude $(DEFS) -Xcompiler -pthread $(EXTRA_NVCCFLAGS)
 # -fmad=false: no fused multiply-add, so device arithmetic matches the CPU
 # reference bit for bit. The build kernels contain no multiply-add anyway.
 KERNELFLAGS := -fmad=false $(if $(filter-out 0,$(REGCAP)),-maxrregcount=$(REGCAP))

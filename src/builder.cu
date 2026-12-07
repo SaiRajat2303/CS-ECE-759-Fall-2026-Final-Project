@@ -14,6 +14,7 @@
 
 #include "lbvh/export.h"
 #include "lbvh/kernels.h"
+#include "lbvh/parallel_copy.h"
 
 namespace lbvh {
 
@@ -87,8 +88,11 @@ bool parseLaunchMode(const std::string& s, LaunchMode& m) {
 // Construction: allocate everything once, outside the timed build
 // ---------------------------------------------------------------------------
 
-Builder::Builder(int n, HostMem hostMem, LaunchMode launch)
-    : n_(n), hostMem_(hostMem), launch_(launch) {
+Builder::Builder(int n, HostMem hostMem, LaunchMode launch, int copyThreads)
+    : n_(n),
+      hostMem_(hostMem),
+      launch_(launch),
+      copyThreads_(copyThreadsFor(static_cast<size_t>(n) * sizeof(Vec3), copyThreads)) {
   if (n < 2) {
     std::fprintf(stderr, "lbvh::Builder needs at least 2 points (got %d)\n", n);
     std::exit(1);
@@ -203,7 +207,10 @@ Builder::~Builder() {
 void Builder::setPoints(const Vec3* points) {
   // The stream is idle here: build() always waits for the GPU before returning.
   // For unified memory this write faults the pages back to the host.
-  std::memcpy(hostPoints_, points, static_cast<size_t>(n_) * sizeof(Vec3));
+  // With copyThreads_ > 1 the copy is split into page-aligned slices, one per
+  // thread; the threads inherit the process's CPU binding (NUMA: see
+  // parallel_copy.h).
+  parallelCopy(hostPoints_, points, static_cast<size_t>(n_) * sizeof(Vec3), copyThreads_);
 }
 
 // Host-to-device step. Kept out of the CUDA Graph so that all four memory
